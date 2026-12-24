@@ -91,6 +91,61 @@ def test_run_tool_errors_go_back_to_model():
     assert seen.chunks == []
 
 
+def test_search_references_repeats_but_read_always_returns_text():
+    first = dict(CHUNKS[1], trans="七年春正月，曹操驻军谯县。")
+    lib = agent.Library([first, *CHUNKS[2:]], lambda query, k, where=None:
+                        [first] if query == "浚儀" else [first, CHUNKS[3]], ERAS)
+    for compact in (False, True):
+        seen = agent.Seen(lib.notes, compact=compact)
+        text, _ = agent.run_tool(lib, seen, "search", '{"query":"浚儀"}')
+        assert first["text"] not in text and first["trans"] in text and "01-0002n0" in text
+        text, log = agent.run_tool(lib, seen, "search", '{"query":"官渡"}')
+        assert text.startswith("[1] (01-0002) 见前文\n\n[2] ") and CHUNKS[3]["text"] in text
+        assert log["chunks"] == ["01-0002", "01-0003"]
+        for _ in range(2):
+            text, _ = agent.run_tool(lib, seen, "read", '{"chunk_id":"01-0002"}')
+            assert first["text"] in text and first["trans"] in text and CHUNKS[2]["text"] in text
+        assert seen.num == {"01-0002": 1, "01-0003": 2, "01-0002n0": 3}
+        assert seen.compact == compact
+
+
+def test_tool_parameters_and_valid_read_hint():
+    seen = agent.Seen(LIB.notes, compact=True)
+    original = seen.add([CHUNKS[1]])
+    assert CHUNKS[1]["text"] in original
+    assert seen.add([CHUNKS[1]]) == "[1] (01-0002) 见前文"
+    for tool, payload in [("read", []), ("search", {"query": None}), ("search", {"query": " "}),
+                          ("read", {"chunk_id": "01-0002", "after": True}),
+                          ("read", {"chunk_id": "01-0002", "before": 4}),
+                          ("read", {"chunk_id": "01-0002n9"})]:
+        text, log = agent.run_tool(LIB, seen, tool, json.dumps(payload))
+        assert log["error"] and not log["chunks"] and "证据不足" in text
+        if tool == "read":
+            assert "01-0002" in text
+    assert seen.chunks == [CHUNKS[1]]
+
+
+def test_scoped_negative_needs_independent_searches_and_citation():
+    def needs_check(reply: str, queries: list[str]) -> bool:
+        seen = agent.Seen(compact=True)
+        seen.add(CHUNKS[:2])
+        rounds = [dict(tool="search", args={"query": q}, chunks=["01-0001"]) for q in queries]
+        return bool(agent.make_check(rounds, seen, lambda *_: None)(reply))
+
+    assert not needs_check("本次未查到 [1]", ["甲", "乙"])
+    assert needs_check("本次未查到 [1]", ["甲", "甲"])
+    assert needs_check("本次未查到 [9]", ["甲", "乙"])
+    assert needs_check("本次查到 [1], 全书未载", ["甲", "乙"])
+
+
+def test_failed_read_is_not_evidence():
+    rounds = [{"tool": "search", "chunks": ["01-0002"]}, {"tool": "read", "chunks": [], "error": "bad id"}]
+    seen = agent.Seen()
+    seen.add([CHUNKS[1]])
+    check = agent.make_check(rounds, seen, lambda *_: None)
+    assert "1 次" in check("答")
+
+
 # ---------- run_agent ----------
 
 def test_agent_no_presearch_then_tools_then_answer():
@@ -102,7 +157,7 @@ def test_agent_no_presearch_then_tools_then_answer():
     r = agent.run_agent("曹操什么时候去过浚仪？", LIB, complete=script)
     first = script.seen[0]["messages"]
     assert [m["role"] for m in first] == ["system", "user", "developer"], "不再由代码先检索; developer 是 LANG_NOTE"
-    assert script.seen[0]["kw"].get("tools") == agent.TOOLS
+    assert script.seen[0]["kw"].get("tools") == agent.default_tools(), "默认使用公开问答工具"
     second = script.seen[1]["messages"]
     assert second[-2]["role"] == "assistant" and second[-2]["tool_calls"][0]["id"] == "a"
     assert second[-1] == {"role": "tool", "tool_call_id": "a", "content": second[-1]["content"]}
@@ -187,14 +242,17 @@ def test_agent_nudge_only_once_and_not_without_search():
 # ---------- 白话切块: 展示原文 + 白话, 引文只认原文 ----------
 
 def test_seen_shows_translation_and_quotes_check_original_only():
-    """白话切块: 交给模型的资料有原文和【白话译文】, chunk 的 text 仍只有原文; 引白话的引文判为找不到."""
+    """白话切块: search 只给白话，read 给原文和白话, chunk 的 text 仍只有原文; 引白话的引文判为找不到."""
     c = {**CHUNKS[1], "trans": "建安七年春正月，曹公驻军谯县。"}
     lib = agent.Library([CHUNKS[0], c] + CHUNKS[2:], lambda q, k, where=None: [c], ERAS)
     script = Script(resp(calls=[tc("c1", "search", query="谯")]), resp(calls=[tc("c2", "read", chunk_id="01-0002")]),
                     resp("「公軍譙」[1]「曹公驻军谯县」[1]"))
     r = agent.run_agent("曹操七年去了哪", lib, complete=script)
     shown = script.seen[1]["messages"][-1]["content"]
-    assert "七年春正月，公軍譙" in shown and "【白话译文】建安七年春正月，曹公驻军谯县。" in shown
+    assert shown.startswith("[1] ") and c["text"] not in shown and "【白话译文】" + c["trans"] in shown
+    full = script.seen[2]["messages"][-1]["content"]
+    assert full.startswith("[1] ") and c["text"] in full and c["trans"] in full
+    assert r["chunks"][0]["text"] == c["text"]
     assert "【白话译文】" not in r["chunks"][0]["text"], "译文不能拼进 chunk 的 text"
     assert dict(r["quotes"]) == {"公軍譙": "01-0002", "曹公驻军谯县": None}, "引白话判成找不到"
 

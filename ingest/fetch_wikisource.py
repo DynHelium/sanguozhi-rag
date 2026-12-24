@@ -77,7 +77,12 @@ def fetch(latest: bool) -> list[ManifestEntry]:
     manifest.sort(key=lambda r: r["juan"])
     if len(manifest) != len(JUANS):
         raise RuntimeError(f"只拿到 {len(manifest)} 卷")
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+    if param == "revids":
+        # 页面可以改名；固定版本只比较卷号与修订号，保持已提交清单不变。
+        if [(r["juan"], r["revid"]) for r in manifest] != [(r["juan"], r["revid"]) for r in old]:
+            raise RuntimeError("下载的卷号和修订号与固定版本不符")
+    else:
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
     return manifest
 
 

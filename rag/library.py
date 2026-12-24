@@ -17,6 +17,7 @@ from rag.schema import ChunkDict, Search, Where
 
 if TYPE_CHECKING:
     from ingest.eras import Era
+    from rag.documents import DocumentView
 
 SEARCH_K = 10   # 模型调用 search 时取几组 (同一源段切出的几块算一组, 见 Library.search). 取得太少时, 只搜 "马忠"
                 # 名额会被蜀汉马忠本传等占满, 吴书里顺带提到的另一个马忠排不进来
@@ -76,6 +77,7 @@ class Library:
         era_keys    简体写法 -> 表里的键, 如 {"黄初": "黃初", "建兴": "建興", ...}; 模型可能写简体
     """
     search_fn: Search
+    documents: "DocumentView | None" = None
 
     def __init__(self, chunks: list[ChunkDict], search: Search, eras_table: "dict[str, Era] | None" = None) -> None:
         self.chunks, self.search_fn = chunks, search
@@ -96,7 +98,7 @@ class Library:
         self.eras: "dict[str, Era]" = eras_table
         self.era_keys = {to_simplified(k): k for k in eras_table}  # 模型可能写简体 (黄初, 青龙)
 
-    def read(self, chunk_id: str, before: int = 0, after: int = 0) -> list[dict]:
+    def read(self, chunk_id: str, before: int = 0, after: int = 0, *, section: int | None = None) -> list[dict]:
         """read 工具: 返回 chunk_id 这一块和它前后的块 (块 dict 的列表, 按下面的顺序, 不重复).
 
         chunk_id 可以是块 id, 也可以是源 id (段落 id 或裴注 id): 模型常拿原文里的段落编号来读, 而块 id 不一定相同.
@@ -119,6 +121,24 @@ class Library:
                 先放所注正文 10-0023, 再跟它的全部注; 被读的 n2.1 已在其中, 不再重复.
         出错: chunk_id 既不是块 id 也不是源 id 时抛 KeyError; before / after 转不成 int 时抛 ValueError / TypeError
         (由调用方接住, 把错误说明回给模型)."""
+        if section is not None:
+            if type(section) is not int or not self.documents or (chunk_id, section) not in self.documents.sections:
+                raise ValueError("无此分节，请核对文书号与 section")
+            if before or after:
+                raise ValueError("查看前后文请改用原块号")
+            return [self.documents.sections[chunk_id, section]]
+        if self.documents and chunk_id in self.documents.narratives:
+            if before or after:
+                raise ValueError("查看前后文请使用原块号")
+            return [self.documents.narratives[chunk_id]]
+        if self.documents and chunk_id in self.documents.excerpts:
+            if before or after:
+                raise ValueError("查看前后文请改用原块号")
+            return list(self.documents.excerpts[chunk_id])
+        if self.documents and chunk_id in self.documents.by_id:
+            if before or after:
+                raise ValueError("文书号只展开所涉完整块，查看前后文请用块号")
+            return [self.chunks[i] for i in self.documents.by_id[chunk_id]]
         if chunk_id in self.pos:
             first = last = self.pos[chunk_id]
         elif chunk_id in self.by_source:
@@ -304,15 +324,29 @@ class Seen:
         notes   段落 id -> 它的裴注块 (Library.notes), 用来提示 "此段还有哪些注没看"; 不给就是 {} (不提示)
     """
 
-    def __init__(self, notes: dict[str, list[dict]] | None = None) -> None:
+    def __init__(self, notes: dict[str, list[dict]] | None = None, *, compact: bool = False) -> None:
+        self.compact = compact
         self.chunks: list[dict] = []
         self.num: dict[str, int] = {}
+        # 本次回答展示过的源段预览，不参与引文编号或已读判断。
+        self.previewed_sources: set[str] = set()
         self.notes = notes or {}
 
-    def add(self, chunks: list[dict]) -> str:
+    def register(self, chunk: dict) -> int:
+        """登记实际展示范围。只看过白话的叙事在读原文后沿用原编号。"""
+        key = chunk["id"]
+        if key not in self.num:
+            self.chunks.append(chunk)
+            self.num[key] = len(self.chunks)
+        elif self.chunks[self.num[key] - 1].get("translation_only") and chunk["text"]:
+            self.chunks[self.num[key] - 1] = chunk
+        return self.num[key]
+
+    def add(self, chunks: list[dict], *, deduplicate: bool | None = None, preview: bool = False) -> str:
         """登记一批块 (search / read 的结果), 返回交给模型的文字 (作为 role "tool" 消息的 content).
 
-        登记: 没见过的块追加到 self.chunks, 编号 = 追加后的长度; 见过的沿用原编号, 不重复登记 (但照样输出).
+        登记: 没见过的块追加到 self.chunks, 编号 = 追加后的长度; 见过的沿用原编号, 不重复登记 (deduplicate 为真时只回指编号和 id，省略时沿用 compact).
+        preview 用于 search，有译文时省略原文，缺译时保留原文。登记的块始终完整。
         输出: 每块一段, 段与段之间空一行 ("\n\n"); chunks 为空时返回 "(没有结果)". 一段 =
             "[编号] " + rag.quotes.source_label(块)                    出处行
             + "\n" + 块的 text                                       原文 (繁体)
@@ -328,28 +362,35 @@ class Seen:
             (此段还有裴注 10-0023n0, 10-0023n1, 10-0023n2.0, 10-0023n2.1 没有显示, 需要时 read 这一段)
 
         译文只拼在展示文字里, 登记的块 text 仍是原文: 引文核对 (rag.quotes.verify_quotes) 只认原文, 引了白话的会判成找不到."""
+        if deduplicate is None:
+            deduplicate = self.compact
         parts = []
         for c in chunks:
-            if c["id"] not in self.num:
-                self.chunks.append(c)
-                self.num[c["id"]] = len(self.chunks)
+            if deduplicate and c["id"] in self.num:
+                parts.append(f"[{self.num[c['id']]}] ({c['id']}) 见前文")
+                continue
+            self.register(c)
             trans = f"\n【白话译文】{c['trans']}" if c.get("trans") else ""
+            original = "" if preview and trans else f"\n{c['text']}"
             shown = {x["id"] for x in chunks} | set(self.num)
             unseen = [n["id"] for src in c["sources"] for n in self.notes.get(src, []) if n["id"] not in shown]
             # 列出没看过的注, 让模型知道可以 read (只看到 10-0023 和 n2.0 时, 荀粲在没显示的 n2.1 里)
             hint = f"\n(此段还有裴注 {', '.join(unseen)} 没有显示, 需要时 read 这一段)" if unseen else ""
-            parts.append(f"[{self.num[c['id']]}] {source_label(c)}\n{c['text']}{trans}{hint}")
+            parts.append(f"[{self.num[c['id']]}] {source_label(c)}{original}{trans}{hint}")
         return "\n\n".join(parts) if parts else "(没有结果)"
 
 
-def load_library(index: str = "trans", alias: str = ALIAS) -> Library:
+def load_library(index: str = "trans", alias: str = ALIAS, *, fold_documents: bool = False) -> Library:
     """读切块, 建检索器, 返回 Library.
 
-    index   "trans" (默认) = 白话索引: 按白话译文检索, 给模型看原文 + 白话;
+    index   "trans" (默认) = 白话索引: 按白话译文检索, search 展示白话，read 展示原文和白话;
             "" = 原文索引, 按原文检索, 用来对照. 见 rag/retrieve.load_chunks.
+    fold_documents 仅白话索引可选，agent 工具折叠文书，read 可传文书号。
     alias   别名扩展方式, 见 rag/retrieve.make_search ("" = 不扩展).
     检索加了锁: 用 bge-m3 编码查询不是线程安全的, 多个问题同时回答 (评测并发跑题, 网页多人同时提问) 时检索排队,
     检索本身很快 (每次约 0.06 秒), 模型请求照样并发."""
+    if fold_documents and index != "trans":
+        raise ValueError("折叠文书需要白话索引")
     chunks = load_chunks(index)
     search = make_search(chunks, index, alias)
     lock = threading.Lock()
@@ -357,4 +398,8 @@ def load_library(index: str = "trans", alias: str = ALIAS) -> Library:
     def locked_search(query: str, k: int, where: Where | None = None) -> list[ChunkDict]:
         with lock:
             return search(query, k, where)
-    return Library(chunks, locked_search)
+    lib = Library(chunks, locked_search)
+    if fold_documents:
+        from rag.documents import DocumentView
+        lib.documents = DocumentView.load(lib)
+    return lib

@@ -1,8 +1,7 @@
 """网页聊天: Gradio 薄包装. 检索和问答全在 rag/agent.py, 这里只管把过程和结果显示出来.
 
     uv sync --extra index --extra ui
-    uv run python -m app.chat --model deepseek-v4.1-flash --effort low   # 后端和 key 在 .env (LLM_BACKEND); .env 设 LLM_BACKEND=anthropic 后用 --model claude-haiku-5-5 --effort medium
-    uv run python -m app.chat                    # 不加参数: 模型取 .env 的 LLM_MODEL, 后端取 LLM_BACKEND
+    uv run python -m app.chat  # OpenRouter / DeepInfra
     uv run python -m tests.test_chat             # 假模型测试, 不连网, 不开网页
 
 一轮对话在页面上是这样 (Gradio 的 messages 格式, 每条是一个 dict):
@@ -42,7 +41,7 @@ import time
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
-from rag import agent, config, llm
+from rag import agent, config, llm, trajectory
 from rag.quotes import source_label
 from rag.skills import Cancelled, SkillReply, logged_request, set_context, trace
 
@@ -224,8 +223,7 @@ MAX_QUESTION_CHARS = 500  # 一个问题最长多少字
 
 
 class Budget:
-    """每天的花费上限 (美元), 按接口返回的实际花费累计 (rag/calls.make_complete 的 stats["cost"]: OpenRouter 和
-    Claude 原生接口都有); 日期变了清零, 进程重启也清零. limit 为 None 时不限.
+    """每天的花费上限 (美元), 按接口返回的实际花费累计 (rag/calls.make_complete 的 stats["cost"]: OpenRouter); 日期变了清零, 进程重启也清零. limit 为 None 时不限.
     多个会话共用一个 Budget, 加锁累加; 问答和游戏的请求都记进来. 每次答完才记账, 几个问题同时在答时可能略超上限."""
 
     def __init__(self, limit: float | None) -> None:
@@ -260,7 +258,8 @@ def check_limits(question: str, history: list[dict], budget: Budget | None) -> s
 
 def make_respond(lib: agent.Library, model: str | None = None, effort: str | None = None,
                  complete_factory: Callable[[], Callable[..., Any]] | None = None, budget: Budget | None = None,
-                 router: "Router | None" = None, show_steps: bool = True) -> Callable[..., Iterator[list[dict]]]:
+                 router: "Router | None" = None, show_steps: bool = True,
+                 compact: bool = False, local_review: bool = False) -> Callable[..., Iterator[list[dict]]]:
     """返回 build_ui 用的 respond(message, history, sid).
 
     message 是字符串或 {"text": ...} (多模态输入框); history 是页面上的消息列表 (格式见模块 docstring).
@@ -385,18 +384,30 @@ def make_respond(lib: agent.Library, model: str | None = None, effort: str | Non
             return
         base = complete_factory() if complete_factory else llm.complete
         extra: dict[str, Any] = {}
+        if compact:
+            tools = agent.compact_tools() + (router.tools() if router else [])
+            note = ("按问题拆分检索, 能一起查的用同轮工具. 证据充足即答, 只写所问, 每点引最短必要原文. "
+                    "只用已给出的块 ID. 没查到只说明本次证据不足, 不推定全书未载. 不把演义当史料.")
+            extra = {"system": agent.system_short(tools, note + (router.agent_note(sid) if router else "")),
+                     "tools": tools, "compact": True}
+        elif router is not None:
+            extra = {"system": agent.system_for(model) + router.agent_note(sid), "tools": agent.TOOLS + router.tools()}
         if router is not None:
-            extra = {"system": agent.system_for(model) + router.agent_note(sid), "tools": agent.TOOLS + router.tools(),
-                     "handlers": router.handlers(sid)}
+            extra["handlers"] = router.handlers(sid)
+        if local_review:
+            extra["local_review"] = True
 
         def fn(emit: Callable[[str, Any], None]) -> dict:
             set_context(sid, "qa", None, cancel)
             trace({"type": "user", "text": question})
             t0 = time.time()
             try:
-                res = agent.run_agent(question, lib, model=model, effort=effort,
-                                      complete=lambda m, **kw: logged_request(base, m, **kw),
-                                      history=to_agent_history(history or []), on_event=emit, **extra)
+                with trajectory.turn("chat", session=trajectory.session(sid), question=question):
+                    res = agent.run_agent(question, lib, model=model, effort=effort,
+                                          complete=lambda m, **kw: logged_request(base, m, **kw),
+                                          history=to_agent_history(history or []), on_event=emit, **extra)
+                    if cancel.is_set():
+                        trajectory.cancelled()
                 trace({"type": "reply", "text": res["reply"], "seconds": round(time.time() - t0, 2)})
                 return res
             finally:
@@ -434,20 +445,25 @@ def main() -> None:
     ap.add_argument("--effort", help="reasoning_effort (none / low / medium / high), 覆盖 .env 的 LLM_REASONING_EFFORT")
     ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--share", action="store_true", help="Gradio 公网临时链接 (默认只在本机)")
+    ap.add_argument("--fold-documents", action="store_true", help="折叠长文书，按文书号或分节读取")
     ap.add_argument("--lan", action="store_true", help="局域网里的其他设备也能访问 (监听 0.0.0.0, 不设密码)")
+    ap.add_argument("--local-review", action="store_true", help="只按原文证据局部修正初稿")
+    ap.add_argument("--compact", action="store_true", help="使用精简问答提示、工具说明和重复资料回指")
     ap.add_argument("--hide-steps", action="store_true", help="不列出检索的每一步, 回答出来前只显示一行 \"正在检索和核对原文\" (公开演示页用)")
     ap.add_argument("--daily-budget", type=float, default=None,
-                    help="每天最多花多少美元 (按接口返回的花费累计, OpenRouter 和 Claude 原生接口都有; 问答和游戏都算), 用完后拒绝新消息; 默认不限")
+                    help="每天最多花多少美元 (按接口返回的花费累计, OpenRouter; 问答和游戏都算), 用完后拒绝新消息; 默认不限")
     args = ap.parse_args()
+    if not (args.lan or args.share):
+        trajectory.local_default()
 
     import gradio as gr  # ui extra; 在这里才导入, 所以测试不需要装 gradio
 
     from rag import calls
-    model = calls.setup(args.model)  # 后端 (DeepSeek 经 OpenRouter / Claude 原生接口) 由 .env 的 LLM_BACKEND 决定; key 或模型不对时退出
+    model = calls.setup(args.model)
     sem = threading.Semaphore(calls.PER_MODEL)
     factory = lambda: calls.make_complete(model, sem)  # noqa: E731  每题新建一个: 计时和记账按题
     print("加载检索索引……")
-    lib = agent.load_library()
+    lib = agent.load_library(fold_documents=args.fold_documents)
     from rag.skills import make_router
     budget = Budget(args.daily_budget)
     def _cal_cost(*a, **kw):
@@ -458,9 +474,11 @@ def main() -> None:
             budget.add(c.stats['cost'])
         
     router = make_router(lib, _cal_cost, model, args.effort)
-    respond = make_respond(lib, model, args.effort, factory, budget, router, show_steps=not args.hide_steps)
+    respond = make_respond(lib, model, args.effort, factory, budget, router, show_steps=not args.hide_steps, compact=args.compact, local_review=args.local_review)
 
     desc = f"`{model or config.LLM_MODEL}`" + (f" · effort {args.effort}" if args.effort else "")  # 不分语言
+    if trajectory.path():
+        desc += " · 本机保存问答与检索记录，清空对话只清除页面历史"
     demo = build_ui(respond, router, desc)
     host = "0.0.0.0" if args.lan else "127.0.0.1"
     if args.lan:

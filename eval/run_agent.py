@@ -1,11 +1,10 @@
 """agent 评测: 每题 x 每个模型跑一遍 rag/agent.run_agent, 记下模型看过哪些块, 回答和引文.
 
-    # 默认配置: DeepSeek V4.1 Flash 经 OpenRouter (只用 rag/calls.PROVIDERS 指定的服务商), 思考 low, 留出题
-    uv run python -m eval.run_agent --models deepseek-v4.1-flash --effort low \
+    # 默认配置: DeepSeek V4.1 Flash 经 OpenRouter (只用 rag/calls.PROVIDERS 指定的服务商), 思考 low, 公开回归题
+    uv run python -m eval.run_agent --models deepseek-v4.1-flash-1214 --effort low \
         --questions eval/questions-holdout.jsonl --name <名>
-    uv run python -m eval.run_agent --models deepseek-v4.1-flash --effort low \
+    uv run python -m eval.run_agent --models deepseek-v4.1-flash-1214 --effort low \
         --questions eval/questions-holdout.jsonl eval/questions-en.jsonl --name cv    # 几套题一个进程跑完 (索引和 embedding 模型只加载一次) -> cv-holdout.jsonl, cv-en.jsonl
-    uv run python -m eval.run_agent --models claude-haiku-5-5 --effort medium ... --name hk   # claude-* 模型: .env 设 LLM_BACKEND=anthropic (见 rag/calls.py)
     uv run python -m eval.run_agent --off review ... --name <名>                # 消融: 关掉某个代码介入 (覆盖 agent.OFF)
     uv run python -m eval.run_agent --rescore --name <名> --questions eval/questions-holdout.jsonl   # 改了 gold / equiv 后重算覆盖字段, 不调模型; --questions 和 --index 要与当初运行时一致
     uv run python -m eval.run_agent --summary --name <名> [--questions ...]     # 只打印汇总 (几套题一起跑的, 带上同样的 --questions)
@@ -18,7 +17,7 @@
 none 题 (资料里没有答案, gold 为空) 照跑, 看模型会不会老实说没找到.
 续跑: 每跑完一题追加一行; 重跑时跳过已有且没出错的 (模型, 题); 跑完后同一 (模型, 题) 只留最后一行.
 
-结果 data/processed/eval_runs/answers/<name>.jsonl, 每行一个 (模型, 题). 示例 (留出题 h-01, 有删节):
+结果 data/processed/eval_runs/answers/<name>.jsonl, 每行一个 (模型, 题). 示例 (公开回归题 h-01, 有删节):
 
     {"model": "deepseek-v4.1-flash",           短名 (模型全名 "/" 后面的部分); 给了 --tag 时写 tag (盲判用)
      "model_full": "deepseek/deepseek-v4.1-flash",
@@ -61,9 +60,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from eval import metrics
-from eval.common import OUT_DIR, is_refusal, out_paths, summary
+from eval.common import OUT_DIR, completed_rows, is_refusal, out_paths, summary
 from eval.run_retrieval import QUESTIONS_PATH, load_jsonl
 from rag import agent, llm
+from rag import trajectory
 from rag.calls import PER_MODEL, make_complete, setup
 from rag.retrieve import load_chunks
 
@@ -118,10 +118,10 @@ def main() -> None:
     ap.add_argument("--effort", help="reasoning_effort (none / low / medium / high), 覆盖 .env")
     ap.add_argument("--tools", help="工具声明换成 eval/agent_prompts/<名字>.tools.json (仓库里不带这个目录, 要自己建); 不给就用 rag/agent.py 的 TOOLS")
     ap.add_argument("--alias", default=agent.ALIAS, help=f"检索的别名扩展方式 (默认 {agent.ALIAS}; \"\" = 不扩展)")
-    ap.add_argument("--jobs", type=int, default=1, help="同时跑几题 (至少为 PER_MODEL x 模型数; 单模型另有并发上限 PER_MODEL)")
+    ap.add_argument("--jobs", type=int, help="同时跑几题 (默认 PER_MODEL x 模型数, 1 为串行)")
     ap.add_argument("--review-mode", default=agent.REVIEW_MODE, choices=["rewrite", "short", "layered", "patch"],
                     help="自查的做法 (agent.REVIEW_MODE): rewrite = 一律重写整篇, short = 没问题只回 无误, "
-                         "layered = 按事实, 推断, \"没有记载 / 演义\" 的说法, 写法四项核对 (默认, 配合 SYSTEM / SYSTEM_CLAUDE), "
+                         "layered = 按事实, 推断, \"没有记载 / 演义\" 的说法, 写法四项核对 (默认, 配合 SYSTEM), "
                          "patch = 核对标准同 layered, 只列出要改的句子由代码替换")
     ap.add_argument("--review-effort", help="自查等作答之后几步的 reasoning_effort (agent.REVIEW_EFFORT); 不给就和作答相同")
     ap.add_argument("--off", nargs="+", choices=["nudge", "nudge_notfound", "nudge_scope", "agg_nudge", "pinyin_who", "lang_note", "lang_fix", "review", "quote_fix", "cite_fix", "none"],
@@ -131,6 +131,7 @@ def main() -> None:
     ap.add_argument("--rescore", action="store_true",
                     help="不跑模型: 按 --questions 指定的题目文件 (gold / equiv) 重算 <name>.jsonl 里已有结果的覆盖字段")
     args = ap.parse_args()
+    trajectory.local_default()
     if args.summary:
         for o in out_paths(args.name, args.questions):
             summary(o)
@@ -148,7 +149,10 @@ def main() -> None:
     agent.REVIEW_MODE = args.review_mode
     agent.REVIEW_EFFORT = args.review_effort
     args.models = [setup(m) for m in args.models]  # 检查 key, 短名补全, 模型和 .env 的 LLM_BACKEND 对得上
-    args.jobs = max(args.jobs, PER_MODEL * len(args.models))
+    if args.jobs is None:
+        args.jobs = PER_MODEL * len(args.models)
+    elif args.jobs < 1:
+        ap.error("--jobs 须为正整数")
     system = (PROMPTS / f"{args.prompt}.txt").read_text(encoding="utf-8").strip() if args.prompt else None
     tool_decl = json.loads((PROMPTS / f"{args.tools}.tools.json").read_text(encoding="utf-8")) if args.tools else None
     outs = out_paths(args.name, args.questions)
@@ -157,7 +161,7 @@ def main() -> None:
         questions = [q for q in load_jsonl(qp) if q["id"] not in SKIP]
         if args.ids:
             questions = [q for q in load_jsonl(qp) if q["id"] in args.ids]
-        done = {(r["model"], r["qid"]) for r in load_jsonl(out) if not r.get("error")} if out.exists() else set()
+        done = completed_rows(out, questions)
         sets.append((out, questions, done))
     lib = agent.load_library("" if args.index == "orig" else args.index, args.alias)
     by_id = {c["id"]: c for c in lib.chunks}
@@ -171,13 +175,14 @@ def main() -> None:
                                .get(agent.REVIEW_MODE, agent.REVIEW_TEXT))}
     label = lambda m: args.tag or m.split("/")[-1]  # noqa: E731
 
+    @trajectory.job("eval.run_agent")
     def one(job: tuple[str, dict, Path]) -> None:
         m, q, out = job
         gold, equiv, t = q.get("gold", []), q.get("equiv", {}), time.time()
         complete = make_complete(m, sems[m])
         try:
             res, err = agent.run_agent(q["q"], lib, model=m, complete=complete,
-                                       system=system, effort=args.effort, tools=tool_decl), None
+                                       system=system, effort=args.effort, tools=tool_decl, history=q.get("history")), None
         except Exception as e:  # 接口报错: 记下来继续, 下次重跑
             res, err = {"reply": "", "chunks": [], "first": [], "quotes": [], "rounds": [], "calls": 0,
                         "prompt_tokens": []}, f"{type(e).__name__}: {e}"[:500]
@@ -188,8 +193,11 @@ def main() -> None:
                "reply": res["reply"], "draft": res.get("draft"), "review_raw": res.get("review_raw"), "quotes": [list(x) for x in res["quotes"]], "cites": res.get("cites", []), "refused": is_refusal(res["reply"]),
                "sec": round(time.time() - t, 1), "rounds": res["rounds"], "calls": res["calls"],
                "prompt_tokens": res["prompt_tokens"], "usage": complete.stats, **meta}
+        if q.get("history"):
+            row["history"] = q["history"]
         if err:
             row["error"] = err
+        trajectory.evaluation(row)
         with lock_out:
             with open(out, "a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")

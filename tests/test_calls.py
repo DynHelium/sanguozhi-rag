@@ -41,26 +41,15 @@ def patched(script):
 
 
 class backend:
-    """with backend("anthropic"): 临时改 config.LLM_BACKEND (和 key), 出来时恢复."""
-    def __init__(self, name, api_key="sk-or-test", anthropic_key="sk-ant-test"):
-        self.new = (name, api_key, anthropic_key)
+    def __init__(self, name, api_key="test"):
+        self.new = name, api_key
 
     def __enter__(self):
-        import os
-        self.saved = (config.LLM_BACKEND, config.LLM_API_KEY, os.environ.get("ANTHROPIC_API_KEY"))
-        config.LLM_BACKEND, config.LLM_API_KEY = self.new[0], self.new[1]
-        if self.new[2] is None:
-            os.environ.pop("ANTHROPIC_API_KEY", None)
-        else:
-            os.environ["ANTHROPIC_API_KEY"] = self.new[2]
+        self.saved = config.LLM_BACKEND, config.LLM_API_KEY
+        config.LLM_BACKEND, config.LLM_API_KEY = self.new
 
-    def __exit__(self, *_):
-        import os
-        config.LLM_BACKEND, config.LLM_API_KEY, key = self.saved
-        if key is None:
-            os.environ.pop("ANTHROPIC_API_KEY", None)
-        else:
-            os.environ["ANTHROPIC_API_KEY"] = key
+    def __exit__(self, *args):
+        config.LLM_BACKEND, config.LLM_API_KEY = self.saved
 
 
 def exits(fn, *a) -> str:
@@ -76,35 +65,20 @@ def test_setup_checks_backend_model_and_key():
     """setup: openai 后端补全短名; 模型和后端对不上, 缺 key, 后端名不认识时退出并提示."""
     with backend("openai"):
         assert R.setup("deepseek-v4.1-flash") == MODEL
-        assert "LLM_BACKEND=anthropic" in exits(R.setup, "claude-haiku-5-5")
+        assert "Anthropic" in exits(R.setup, "claude-haiku-5-5")
     with backend("openai", api_key=""):
         assert "LLM_API_KEY" in exits(R.setup, "deepseek-v4.1-flash")
     with backend("anthropic"):
-        assert R.setup("claude-haiku-5-5") == "claude-haiku-5-5"
-        assert "只能用 claude-* 模型" in exits(R.setup, "deepseek-v4.1-flash")
-    with backend("anthropic", anthropic_key=None):
-        assert "ANTHROPIC_API_KEY" in exits(R.setup, "claude-haiku-5-5")
-    with backend("local"):
-        assert "openai 或 anthropic" in exits(R.setup, "my-model")
+        assert "LLM_BACKEND" in exits(R.setup, MODEL)
     with backend("openai"):
         assert "deepseek/deepseek-v4.1-flash" in exits(R.setup, "my-model"), "没有 提供方/ 的模型名退出并提示"
 
 
 def test_setup_model_name_forms():
-    """anthropic/ 前缀: OpenRouter 后端照收 (经 OpenRouter 调 claude-* 模型), Claude 原生接口去掉前缀; 别的提供方前缀退出.
-    大小写和首尾空白不影响; 不在价目表里的 claude-* 模型提醒花费记 0; .env 的 LLM_MODEL 为空时填上 (rag/llm.client 要它)."""
-    import contextlib, io
     with backend("openai"):
-        assert R.setup("anthropic/claude-haiku-5-5") == "anthropic/claude-haiku-5-5"
+        assert "Anthropic" in exits(R.setup, "anthropic/claude-haiku-5-5")
         assert R.setup("  DeepSeek-V4.1-Flash ") == MODEL
-    with backend("anthropic"):
-        assert R.setup("anthropic/claude-haiku-5-5") == "claude-haiku-5-5"
-        assert R.setup("CLAUDE-HAIKU-5-5") == "claude-haiku-5-5"
-        assert "只能用 claude-* 模型" in exits(R.setup, "deepseek/deepseek-v4.1-flash")
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            assert R.setup("claude-sonnet-5-5") == "claude-sonnet-5-5"
-        assert "花费会记成 0" in err.getvalue()
+        assert R.setup("deepseek-v4.1-flash-1214") == config.FLASH_MODEL
     saved = config.LLM_MODEL
     try:
         config.LLM_MODEL = ""
@@ -203,9 +177,10 @@ def test_openrouter_pins_provider_and_asks_usage():
         body = calls[0]["extra_body"]
         assert body["provider"]["only"] == R.PROVIDERS[MODEL] and body["usage"] == {"include": True}
         assert calls[0]["tools"] == ["t"], "其他参数原样透传"
-        with backend("anthropic"):
-            R.make_complete("claude-haiku-5-5", threading.Semaphore(1))([], model="claude-haiku-5-5")
-        assert "extra_body" not in calls[1], "Claude 后端不加 (没有它 OpenRouter 不返回花费, 所以 openai 后端一定要加)"
+        with backend("openai"):
+            R.make_complete(config.FLASH_MODEL, threading.Semaphore(1))([], model=config.FLASH_MODEL)
+        for call in calls:
+            assert call["extra_body"]["provider"] == {"only": ["deepinfra"], "allow_fallbacks": False}
     finally:
         restore()
 

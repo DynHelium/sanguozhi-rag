@@ -101,6 +101,18 @@ def test_respond_shows_error():
     assert "出错" in outs[-1][-1]["content"] or "服务商挂了" in outs[-1][-1]["content"]
 
 
+def test_compact_web_route_preserves_tools():
+    router = skills.Router({}, skills.load_skills())
+    script = Script(resp("你好"))
+    respond = chat.make_respond(LIB, model="claude-haiku-5-5", complete_factory=lambda: script,
+                                router=router, compact=True)
+    assert list(respond("你好", [], "compact"))[-1][-1]["content"] == "你好"
+    sent = script.seen[0]
+    assert "证据不足" in sent["messages"][0]["content"]
+    assert sent["kw"]["tools"] == agent.compact_tools() + router.tools()
+    assert len(str(agent.compact_tools())) < len(str(agent.TOOLS))
+
+
 def test_respond_ignores_blank():
     """空白问题什么都不 yield."""
     assert list(chat.make_respond(LIB)("  ", [])) == []
@@ -213,10 +225,12 @@ def test_new_message_interrupts_old_one():
 
 def test_runtime_messages_follow_question_language():
     """进度, 折叠框标题和限制说明跟着这一问的语言: 有汉字用中文, 否则英文; 界面文字两种语言的键一致."""
-    out, _ = run("Did Cao Cao go to Junyi?", [], resp(calls=[tc("c1", "search", query="浚儀")]), resp("Yes [1]"))
+    out, _ = run("Did Cao Cao go to Junyi?", [], resp(calls=[tc("c1", "search", query="浚儀")]), resp("Yes [1]"), resp("Yes [1]"))
+    assert any(m["content"] == "Yes [1]" for m in out[-1])
     titles = [m.get("metadata", {}).get("title", "") for m in out[-1]]
     assert any(x.startswith("Search steps") for x in titles) and "· Search: 浚儀" in out[-1][0]["content"], out[-1]
-    out, _ = run("曹操去过浚仪吗", [], resp(calls=[tc("c1", "search", query="浚儀")]), resp("去过 [1]"))
+    out, _ = run("曹操去过浚仪吗", [], resp(calls=[tc("c1", "search", query="浚儀")]), resp("去过 [1]"), resp("去过 [1]"))
+    assert any(m["content"] == "去过 [1]" for m in out[-1])
     assert out[-1][0]["metadata"]["title"].startswith("检索过程") and "· 搜索: 浚儀" in out[-1][0]["content"]
     assert "too long" in chat.check_limits("Q" * (chat.MAX_QUESTION_CHARS + 1), [], None)
     budget = chat.Budget(0.01)

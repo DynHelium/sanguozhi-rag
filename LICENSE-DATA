@@ -33,3 +33,11 @@
 7. 海龟汤题库 data/soup/*.jsonl（以及 eval-judging 分支里的评测结果 eval/results/*）
    题目、汤底、标准问答和评测记录按 CC BY-SA 4.0 授权。其中的原文摘录同第 5 项：古籍文字属公有领域，
    断句标点来自维基文库录入，按 CC BY-SA 4.0 随本文件提供。
+
+8. 文书目录 data/processed/documents.jsonl
+   据第 1 项固定修订版的《三国志》正文、裴注和第 6 项译文整理。参考《三国志文类》和
+   严可均辑《全上古三代秦汉三国六朝文》核对篇目。目录含篇名、人物、背景、分节、
+   段落位置和校验值，不附带整篇标点原文。可授权部分按 CC BY-SA 4.0 提供。
+
+9. 别名补充表 data/aliases_extra.json 与拼音表 data/aliases_pinyin.json
+   据第 3 项的名称整理，按 CC BY-SA 4.0 提供。

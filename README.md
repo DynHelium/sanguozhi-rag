@@ -14,7 +14,7 @@ The repository contains the whole pipeline: parsing and chunking the original te
 used for retrieval, hybrid retrieval, the agent, a web chat, two history games, and the evaluation.
 
 **Try it:** [huggingface.co/spaces/helium-hf/sanguozhi-rag](https://huggingface.co/spaces/helium-hf/sanguozhi-rag)
-(Claude Haiku 5.5; the games are in Chinese). The demo has a daily spending cap and sleeps when idle, so the first visit
+(games are in Chinese). The demo has a daily spending cap and sleeps when idle, so the first visit
 after a quiet period takes about two minutes.
 
 ![Web chat in English: the agent searches the original text and answers with cited quotations](docs/images/chat-en.gif)
@@ -26,20 +26,21 @@ after a quiet period takes about two minutes.
   who shares it) and `era` (reign-era year → Common Era year).
 - **Search in modern Chinese, quote the original.** Questions are in modern Chinese or English; the text is Classical
   Chinese. Retrieval runs over a modern-Chinese translation of the whole book, combining BM25, dense vectors (bge-m3) and
-  alias expansion (a question about 曹操 also finds passages that call him 太祖 or 曹公). The model sees each passage in
-  both versions but quotes only the original.
+  alias expansion (a question about 曹操 also finds passages that call him 太祖 or 曹公). With document folding enabled, the agent can open a long document
+  by ID or section and check quotations against the original.
 - **Quotation checks in code.** Every 「」 quotation in an answer is matched verbatim against the passages the model saw,
   and the `[n]` after it is checked against the passage that contains it.
-- **Two LLM backends.** DeepSeek V4.1 Flash through OpenRouter (default) or Claude Haiku 5.5 through the native Claude
-  API, chosen in `.env`.
+- **Model.** DeepSeek V4.1 Flash 1214 via OpenRouter, pinned to DeepInfra with fallback disabled.
 - **Games.** *Three Kingdoms Turtle Soup* (三国海龟汤), a lateral-thinking puzzle built from passages in the text, and
   *Guess the Person* (猜人物), in which you guess a person the program picked or the agent guesses yours. Both run inside
   the chat; the answer stays in code and a separate judge sees the source passages.
 
 ## Quickstart
 
+SQLite logging is off by default. Set `RAG_TRAJECTORY=1` to log locally to `~/.sanguozhi-rag/trajectory.sqlite3`. Set `RAG_GAME_LOG=0` to disable the separate JSONL logs. Run `git config core.hooksPath .githooks` after cloning to enable the pre-push allowlist and the macOS pre-commit tests. On macOS, install uv first. The hook rebuilds chunks and runs the offline suite on staged files in a temporary directory. It downloads the pinned volumes if the local corpus is missing or the manifest differs.
+
 Requires [uv](https://docs.astral.sh/uv/) and Python ≥ 3.11. Downloading the text and the embedding model needs network
-access; asking questions calls the model through OpenRouter or the Claude API and is billed to your key.
+access; asking questions calls the model through OpenRouter and is billed to your key.
 
 ```bash
 git clone https://github.com/DynHelium/sanguozhi-rag.git && cd sanguozhi-rag
@@ -49,17 +50,14 @@ uv run python -m ingest.trans_chunks        # pair each chunk with its modern-Ch
 uv run python -m rag.dense --trans          # encode the translation chunks with bge-m3 (about 2.3 GB download, ~7 min)
 
 cp .env.example .env                        # put your OpenRouter key in LLM_API_KEY
-uv run python -m app.chat --model deepseek-v4.1-flash --effort low   # open http://localhost:7860
+uv run python -m app.chat --fold-documents --model deepseek-v4.1-flash-1214 --effort low   # open http://localhost:7860
 ```
 
 One question from the command line:
 
 ```bash
-uv run python -m rag.agent "Is the Oath of the Peach Garden real?" --model deepseek-v4.1-flash --effort low
+uv run python -m rag.agent "Is the Oath of the Peach Garden real?" --model deepseek-v4.1-flash-1214 --effort low
 ```
-
-To use Claude Haiku 5.5, run `uv sync --extra anthropic` and set `LLM_BACKEND=anthropic`, `LLM_MODEL=claude-haiku-5-5`,
-`LLM_REASONING_EFFORT=medium` and `ANTHROPIC_API_KEY` in `.env` (the lines are in `.env.example`).
 
 Retrieval alone, without an LLM or the embedding model:
 
@@ -86,7 +84,7 @@ flowchart TB
         E["Alias expansion"] --> F
     end
     subgraph agent["Agent"]
-        Q["Question"] --> L["Agent loop<br/>DeepSeek V4.1 Flash<br/>or Claude Haiku 5.5"]
+        Q["Question"] --> L["Agent loop<br/>DeepSeek V4.1 Flash 1214"]
         L --> R["Self-review +<br/>quotation check"]
         R --> O["Answer with<br/>cited quotations [n]"]
     end
@@ -99,10 +97,24 @@ flowchart TB
 The agent loop calls the model, runs the tools it asks for and sends the results back until it answers; the last
 request carries no tools, so the round limit holds. Around the loop, code asks the model to search again when it
 answered after too few searches or said the text has no record of something, runs one self-review of the answer, and
-checks the quotations. Instructions from the code are sent as `developer` messages (system messages in the Claude API),
+checks the quotations. Instructions from the code are sent as `developer` messages,
 never as the user. Design decisions and their reasons: [docs/DESIGN.md](docs/DESIGN.md) (in Chinese).
 
 ## Evaluation
+
+### Historical results on the second question bank
+
+On the same 77 single-turn Chinese questions, Haiku 5.5 gave fully correct answers on **20/77 (25.97%)**
+in its first closed-book run, **51/77 (66.23%)** with tools alone and **63/77 (81.82%)** with the full system.
+That is a **55.84 percentage point** gain over closed-book. Incorrect answers fell from 31 to 3.
+The production run lacked three multi-turn questions, so we excluded them from all three groups.
+
+GPT-6.2 Sol reviewed uncertain judgments against the original checklists. Retrieval, prompting and self-review
+changed together. Five answers received lower grades with the full system. In one response the model quoted
+an edict praising a general, then denied that he had received praise. In another it confused the families
+of two people with the same name. Check conclusions against the sources. Haiku evaluation has ended.
+
+### First evaluation
 
 **Retrieval.** 48 questions with gold passages; hit@k counts a hit when a chunk containing the answer passage is among
 the top k (loose: an annotation attached to it also counts).
@@ -113,7 +125,7 @@ the top k (loose: an annotation attached to it also counts).
 | BM25 + dense + alias expansion, original text | 0.31 | 0.60 | 0.69 | 0.43 |
 | BM25 + dense + alias expansion, translation (used by the agent) | 0.52 | 0.67 | 0.81 | 0.59 |
 
-On 37 held-out questions the agent's retriever reaches hit@10 0.97 (BM25 over the original text: 0.78).
+On 37 public regression questions the agent's retriever reaches hit@10 0.97 (BM25 over the original text: 0.78).
 
 **What retrieval adds to the answers.** 50 questions, each asked in Chinese and in English, answered by each model in
 five setups. The first four share one minimal prompt (answer from the *Sanguozhi*, state facts, say when unsure) and
@@ -159,7 +171,7 @@ an LLM (Claude Sonnet) that searches the original text. Method, full results and
   It is used for retrieval and to help the model read; quotations always use the original.
 - The quotation check proves only that a quoted passage exists and is cited correctly, not that paraphrases and
   interpretations are right.
-- The evaluation is small (50 questions, one run per setup) and judged by an LLM; differences of a few questions are
+- The first answer evaluation is small (50 questions, one run per setup) and judged by an LLM; differences of a few questions are
   within noise.
 
 ## Data and licenses

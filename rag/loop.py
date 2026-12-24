@@ -12,6 +12,8 @@ so the model can only answer in text (relying on tool_choice="none" instead fail
 """
 from typing import Any, Callable
 
+from rag import trajectory
+
 MAX_ROUNDS = 5  # 模型最多调用几轮工具 (一轮里可以有多个调用); 模型要自己从零检索 (代码不预先检索), 所以多给几轮
 FINAL_TURN = ("工具调用次数已经用完, 不能再调用任何工具. 请只根据上面已经查到的资料, 用文字完整回答原问题; "
               "资料里没有的就说没有找到. 不要输出工具调用.")
@@ -57,6 +59,7 @@ def agent_loop(messages: list[dict], tools: list[dict], complete: Callable[..., 
         {"role": "tool", "tool_call_id": "a", "content": run_tool("search", '{"query": "浚儀"}')}
         {"role": "tool", "tool_call_id": "b", "content": run_tool("era", '{"era": "建安", "year": 7}')}
     tool 消息只有这三个键, 顺序和 tool_calls 一致. tc.id 为空时 (少数模型不给) 用 f"call_{r}_{i}" 代替, assistant 和 tool 两条消息里用同一个 id.
+
     """
     for r in range(max_rounds + 1):
         last = r == max_rounds
@@ -84,5 +87,7 @@ def agent_loop(messages: list[dict], tools: list[dict], complete: Callable[..., 
             }
         )
         for c in batch:
-            messages.append({"role": "tool", "tool_call_id": c["id"], "content": run_tool(c["name"], c["arguments"])})
+            text = run_tool(c["name"], c["arguments"])
+            trajectory.event("tool", call=c, output=text)
+            messages.append({"role": "tool", "tool_call_id": c["id"], "content": text})
     return ""  # 走不到: 最后一次一定 return

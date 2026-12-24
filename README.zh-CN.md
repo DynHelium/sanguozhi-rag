@@ -11,7 +11,7 @@
 仓库包含完整的流程：原文解析和切块、用于检索的全书白话译文、混合检索、agent、网页聊天、两个历史游戏，以及评测。
 
 **在线试用：** [huggingface.co/spaces/helium-hf/sanguozhi-rag](https://huggingface.co/spaces/helium-hf/sanguozhi-rag)
-（Claude Haiku 5.5）。演示页每天有花费上限；一段时间没人访问会休眠，之后第一次打开要等两分钟左右。
+。演示页每天有花费上限；一段时间没人访问会休眠，之后第一次打开要等两分钟左右。
 
 ![网页聊天：agent 检索原文，回答里引用原文并标出处](docs/images/chat-zh.gif)
 
@@ -20,15 +20,17 @@
 - **依据原文回答。** agent 用四个工具自己决定查什么、读什么：`search`（检索）、`read`（读前后文；读裴注时附上它注的正文）、
   `who`（一个名字或称号指谁、有几个同名的人）、`era`（年号第几年换算成公元年）。
 - **用白话检索，引原文。** 提问是白话或英文，原文是文言。检索在全书白话译文上做，结合 BM25、向量（bge-m3）和别名扩展
-  （问"曹操"也能找到写"太祖""曹公"的段落）。模型同时看到原文和白话，但只引原文。
+  （问"曹操"也能找到写"太祖""曹公"的段落）。开启文书折叠后，长文书先展示提示。模型可按文书号和分节读取正文，引用时核对原文。
 - **代码核对引文。** 回答里「」中的每一处引文，都在模型看过的段落里逐字核对，后面的 `[n]` 也核对是否指向含有这段文字的那一块。
-- **两种大模型后端。** DeepSeek V4.1 Flash（经 OpenRouter，默认）或 Claude Haiku 5.5（Claude 原生接口），在 `.env` 里选。
+- **大模型。** 经 OpenRouter 调用 DeepSeek V4.1 Flash 1214，固定 DeepInfra，禁用跨服务商回退。
 - **游戏。** 三国海龟汤（谜题取自原文的推理游戏）和猜人物（你猜程序选的人，或者让 agent 猜你想的人），都在聊天里玩；
   谜底只在代码里，另开的裁判看着出处原文作答。
 
 ## 快速开始
 
-需要 [uv](https://docs.astral.sh/uv/) 和 Python ≥ 3.11。下载原文和向量模型要联网；提问会经 OpenRouter 或 Claude API 调用模型，
+SQLite 轨迹默认关闭。设置 `RAG_TRAJECTORY=1` 后写入 `~/.sanguozhi-rag/trajectory.sqlite3`。另设 `RAG_GAME_LOG=0` 可关闭独立的 JSONL 日志。克隆后执行 `git config core.hooksPath .githooks` 启用推送白名单。
+
+需要 [uv](https://docs.astral.sh/uv/) 和 Python ≥ 3.11。下载原文和向量模型要联网；提问会经 OpenRouter 调用模型，
 费用记在你的 key 上。
 
 ```bash
@@ -39,17 +41,14 @@ uv run python -m ingest.trans_chunks        # 每块配上白话译文
 uv run python -m rag.dense --trans          # 用 bge-m3 给白话切块编码 (下载约 2.3 GB, 约 7 分钟)
 
 cp .env.example .env                        # 在 LLM_API_KEY 填 OpenRouter 的 key
-uv run python -m app.chat --model deepseek-v4.1-flash --effort low   # 打开 http://localhost:7860
+uv run python -m app.chat --fold-documents --model deepseek-v4.1-flash-1214 --effort low   # 打开 http://localhost:7860
 ```
 
 命令行问一题：
 
 ```bash
-uv run python -m rag.agent "桃园结义是真的吗？" --model deepseek-v4.1-flash --effort low
+uv run python -m rag.agent "桃园结义是真的吗？" --model deepseek-v4.1-flash-1214 --effort low
 ```
-
-用 Claude Haiku 5.5：`uv sync --extra anthropic`，在 `.env` 里设 `LLM_BACKEND=anthropic`、`LLM_MODEL=claude-haiku-5-5`、
-`LLM_REASONING_EFFORT=medium` 和 `ANTHROPIC_API_KEY`（`.env.example` 里有这几行）。
 
 只试检索，不用大模型也不用向量模型：
 
@@ -76,7 +75,7 @@ flowchart TB
         E["别名扩展"] --> F
     end
     subgraph agent["Agent"]
-        Q["问题"] --> L["agent 循环<br/>DeepSeek V4.1 Flash<br/>或 Claude Haiku 5.5"]
+        Q["问题"] --> L["agent 循环<br/>DeepSeek V4.1 Flash 1214"]
         L --> R["自查 +<br/>引文核对"]
         R --> O["带引文和出处 [n]<br/>的回答"]
     end
@@ -88,9 +87,17 @@ flowchart TB
 
 agent 循环调用模型，执行它要的工具，把结果交回去，直到它作答；最后一次请求不带工具，轮数上限由此保证。循环之外，
 代码在模型搜得太少就作答、或者说原文没有记载时要求它再查一次，作答后让它自查一遍，并核对引文。代码给模型的指令用
-`developer` 消息发送（Claude 接口里是 system 消息），不冒充用户。设计取舍和理由见 [docs/DESIGN.md](docs/DESIGN.md)。
+`developer` 消息发送，不冒充用户。设计取舍和理由见 [docs/DESIGN.md](docs/DESIGN.md)。
 
 ## 评测
+
+### 第二版题库的历史结果
+
+Haiku 5.5 在相同的 77 道中文单轮题上，首轮闭卷全对 **20/77（25.97%）**，仅给工具全对 **51/77（66.23%）**，完整框架全对 **63/77（81.82%）**。从闭卷到完整框架，全对率提高 **55.84 个百分点**，全错从 31 道降至 3 道。生产配置缺少的 3 道多轮题未计入。
+
+这些结果沿用逐题清单，存疑回答由 GPT-6.2 Sol 复判。完整框架同时改变了检索、提示和自查，仍有 5 道题降档。模型有时引了褒奖某位将领的诏书，随后又否认他受过褒奖，也会把同名人物的家族关系混在一起。请对照原文核查结论。Haiku 评测已结束。
+
+### 第一版评测
 
 **检索。** 48 道标了 gold 段落的检索题；hit@k 是答案所在的块是否在前 k 名（宽松口径：挂在它上面的裴注也算）。
 
@@ -100,7 +107,7 @@ agent 循环调用模型，执行它要的工具，把结果交回去，直到�
 | BM25 + 向量 + 别名扩展，搜原文 | 0.31 | 0.60 | 0.69 | 0.43 |
 | BM25 + 向量 + 别名扩展，搜白话（agent 用的） | 0.52 | 0.67 | 0.81 | 0.59 |
 
-37 道留出题上，agent 用的检索 hit@10 为 0.97（搜原文的 BM25 为 0.78）。
+37 道公开回归题上，agent 用的检索 hit@10 为 0.97（搜原文的 BM25 为 0.78）。
 
 **检索对回答的帮助。** 50 道题，每题中英文各问一次，每个模型分五组回答。前四组共用一份最小的 prompt（以《三国志》为准、
 直接陈述事实、不确定就说不确定），只差给模型什么资料；最后一组是网页聊天用的配置：
@@ -139,7 +146,7 @@ Haiku 提升最多：闭卷时中英文各错 15 题，100 份回答里有 23 �
 - 回答只依据《三国志》和裴注，其他史书和后世研究不在范围内。范围由 prompt 要求，代码不强制。
 - 白话译文由大模型翻译，只对照原文校对过，会有错误。它只用于检索和帮助模型读懂原文，回答里的引文一律用原文。
 - 引文核对只能证明"这段话原文里有、编号对"，不能保证转述和解读正确。
-- 评测规模小（50 题，每组跑一遍），判卷是大模型；几题之差在误差之内。
+- 第一版回答评测规模小（50 题，每组跑一遍），判卷是大模型；几题之差在误差之内。
 
 ## 数据和授权
 

@@ -1,4 +1,4 @@
-# 离线测试: 不调大模型, 不下载 bge-m3. 三个系统都跑, 因为代码要在 macOS / Windows / Linux 上都能用.
+# 离线测试: 不调大模型, 不下载 bge-m3. Linux 和 Windows 在 CI 跑，macOS 在本地提交前跑。
 # 先按固定 revid 下载维基文库原文并解析切块, 这样用真实数据的测试也会跑 (下载失败时这些测试自己跳过).
 name: tests
 
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
       PYTHONUTF8: "1"
@@ -21,7 +21,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv sync
       - run: uv run python -m ingest.use_wikisource
-        continue-on-error: true
+      - run: uv run python -m ingest.trans_chunks
       - run: uv run python -m tests
 
   # 带真实 bge-m3 的测试: 要下载约 2.3GB 模型, 只在手动触发时跑
@@ -36,3 +36,142 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --extra index
       - run: uv run python -m tests dense
+
+  space:
+    needs: offline
+    if: github.repository == 'DynHelium/sanguozhi-rag' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: space-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The legacy branch predates document retrieval. Never deploy it.
+      - id: ready
+        run: |
+          if git ls-files --error-unmatch data/processed/documents.jsonl >/dev/null 2>&1; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Skipping pre-document release"
+          fi
+      - uses: astral-sh/setup-uv@v5
+        if: steps.ready.outputs.ready == 'true'
+      - name: Check the live vector cache against rebuilt translations
+        if: steps.ready.outputs.ready == 'true'
+        run: |
+          uv sync --frozen
+          uv run --frozen python -m ingest.use_wikisource
+          uv run --frozen python -m ingest.trans_chunks
+          uv run --frozen python - <<'PY'
+          import json, os
+          from urllib.request import urlopen
+          from rag import dense, retrieve
+          def read(url):
+              with urlopen(url, timeout=45) as response:
+                  return json.load(response)
+          space = "helium-hf/sanguozhi-rag"
+          rev = read(f"https://huggingface.co/api/spaces/{space}")["sha"]
+          meta = read(f"https://huggingface.co/spaces/{space}/resolve/{rev}/data/index/dense-trans-BAAI__bge-m3.json")
+          chunks = retrieve.load_chunks("trans")
+          if meta != dense.cache_key(chunks, dense.config.EMBED_MODEL, dense.MAX_SEQ["trans"]):
+              raise SystemExit("Translation index changed. Rebuild and publish the Space cache together with the corpus.")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"SPACE_PARENT={rev}", file=env)
+          PY
+          python3 -m venv "$RUNNER_TEMP/hf"
+          "$RUNNER_TEMP/hf/bin/pip" install huggingface-hub==1.32.0
+      - name: Compare allowlisted files and publish changes on main only
+        if: steps.ready.outputs.ready == 'true'
+        env:
+          HF_SPACE_TOKEN: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && secrets.HF_SPACE_TOKEN || '' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            test "$GITHUB_REF" = refs/heads/main
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+            : "${HF_SPACE_TOKEN:?Configure HF_SPACE_TOKEN with write access only to this Space}"
+          fi
+          "$RUNNER_TEMP/hf/bin/python" -I - <<'PY'
+          import hashlib, os, subprocess
+          from huggingface_hub import HfApi, CommitOperationAdd
+          space = "helium-hf/sanguozhi-rag"
+          parent = os.environ["SPACE_PARENT"]
+          api = HfApi(token=False)
+          live = {f.path: f.blob_id for f in api.list_repo_tree(space, repo_type="space", revision=parent, recursive=True) if hasattr(f, "blob_id")}
+          files = ["LICENSE", "LICENSE-DATA", "skills/guess_person/SKILL.md", "skills/turtle_soup/SKILL.md",
+                   "data/aliases.json", "data/aliases_extra.json", "data/aliases_pinyin.json", "data/eras.json",
+                   "data/sources/sanguozhi/raw/manifest.json", "data/sources/sanguozhi/patches.yaml",
+                   "data/processed/documents.jsonl", "data/soup/puzzles.jsonl"]
+          files += [f"data/processed/translations/卷{i:02d}.jsonl" for i in range(1, 66)]
+          for package, modules in {
+              "rag": "__init__ agent alias bm25 calls chunk config context dense documents focused_review fusion guess library llm loop normalize quotes retrieve schema skills soup trajectory",
+              "app": "__init__ chat soup",
+              "ingest": "__init__ eras trans_chunks wikitext sanguozhi fetch_wikisource use_wikisource",
+          }.items():
+              files.extend(f"{package}/{module}.py" for module in modules.split())
+          for required in ("app.py", "requirements.txt", "README.md", "data/index/dense-trans-BAAI__bge-m3.npy"):
+              if required not in live:
+                  raise SystemExit(f"Missing Space prerequisite: {required}")
+          changes = []
+          for path in files:
+              data = subprocess.check_output(["git", "show", "HEAD:" + path])
+              if hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() != live.get(path):
+                  changes.append(CommitOperationAdd(path_in_repo=path, path_or_fileobj=data))
+          print(len(files), "checked. Changed:", [item.path_in_repo for item in changes])
+          target = parent
+          if changes and os.environ["GITHUB_EVENT_NAME"] in ("push", "workflow_dispatch") and os.environ["GITHUB_REF"] == "refs/heads/main":
+              result = api.create_commit(repo_id=space, repo_type="space", operations=changes, parent_commit=parent,
+                                      token=os.environ["HF_SPACE_TOKEN"], commit_message="Sync main " + os.environ["GITHUB_SHA"])
+              target = result.oid
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"SPACE_TARGET={target}", file=env)
+          PY
+      - name: Verify the deployed Space revision and live Gradio chatbot
+        if: steps.ready.outputs.ready == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        timeout-minutes: 16
+        run: |
+          python3 -I - <<'PY'
+          import json, os, re, time
+          from urllib.request import Request, urlopen
+
+          target = os.environ["SPACE_TARGET"]
+          if not re.fullmatch("[0-9a-f]{40}", target):
+              raise SystemExit("Invalid Space revision")
+          hub = "https://huggingface.co/api/spaces/helium-hf/sanguozhi-rag"
+          app = "https://helium-hf-sanguozhi-rag.hf.space/config"
+
+          def get(url):
+              req = Request(url, headers={"Cache-Control": "no-cache"})
+              with urlopen(req, timeout=12) as response:
+                  data = json.load(response)
+              if not isinstance(data, dict):
+                  raise ValueError("Unexpected JSON")
+              return data
+
+          deadline = time.monotonic() + 900
+          while time.monotonic() < deadline:
+              try:
+                  info = get(hub)
+                  runtime = info.get("runtime") or {}
+                  stage, running = runtime.get("stage"), runtime.get("sha")
+                  print(f"Expected {target}, running {running}, stage {stage}", flush=True)
+                  if info.get("sha") == target and stage in {"BUILD_ERROR", "RUNTIME_ERROR", "CONFIG_ERROR", "PAUSED"}:
+                      raise SystemExit(f"Space failed: {stage}. Check the Space logs.")
+                  # Accessing the public app also wakes a sleeping Space.
+                  if stage == "SLEEPING" or (stage == "RUNNING" and running == target == info.get("sha")):
+                      config = get(app)
+                      components = {c.get("type") for c in config.get("components", []) if isinstance(c, dict)}
+                      if stage == "RUNNING" and {"chatbot", "textbox"} <= components and config.get("dependencies"):
+                          print(f"Chatbot ready at {target}")
+                          break
+              except (OSError, ValueError, TypeError) as exc:
+                  print(f"Retrying health check: {exc}", flush=True)
+              time.sleep(15)
+          else:
+              raise SystemExit(f"Space did not become healthy at {target} within 15 minutes")
+          PY
