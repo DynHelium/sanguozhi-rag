@@ -4,7 +4,7 @@
     uv run python -m tests.test_sanguozhi
 
 输入: data/sources/sanguozhi/raw/卷NN.wiki (先用 ingest.fetch_wikisource 下载) 和 patches.yaml.
-输出: 每行一个 rag/schema.Paragraph. 仓库里只放去掉标点的白文 (ingest/baiwen.py), 这个文件由使用者自己生成.
+输出: 每行一个 rag/schema.Paragraph. 原文数据由 ingest.use_wikisource 在本地生成。
 
     卷01.wiki: `太祖武皇帝，沛國譙人也，……漢相國參之後。{{*|〔《[[曹瞞傳]]》曰：〕太祖一名吉利，……}}桓帝世，……`
         |

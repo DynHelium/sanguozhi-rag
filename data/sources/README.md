@@ -5,7 +5,7 @@
 
 | 层级 | 书 | 作者 / 时代 | 收录范围 | 目录 | 文本来源 | 状态 |
 |---|---|---|---|---|---|---|
-| 1 主 | 《三国志》正文 | 陈寿 / 西晋 | 全书 65 卷（魏书 30、蜀书 15、吴书 20） | `sanguozhi/` | 维基文库 wikitext（CC BY-SA 4.0），各卷页面与 revid 见 `sanguozhi/raw/manifest.json`（2026-09 下载） | 仓库里只放白文 `sanguozhi/baiwen.jsonl`（去掉标点，`ingest/baiwen.py` 生成）；标点版用 `uv run python -m ingest.use_wikisource` 按 revid 下载、解析、切块 |
+| 1 主 | 《三国志》正文 | 陈寿 / 西晋 | 全书 65 卷（魏书 30、蜀书 15、吴书 20） | `sanguozhi/` | 维基文库 wikitext（CC BY-SA 4.0），各卷页面与 revid 见 `sanguozhi/raw/manifest.json`（2026-09 下载） | 运行 `uv run python -m ingest.use_wikisource` 按 revid 下载、解析、切块 |
 | 2 主 | 裴松之注 | 裴松之 / 刘宋 | 全部，挂在所注正文上 | 同上 | 同上（`{{*|…}}` 模板） | 同上 |
 | 3 辅 | 《后汉书》 | 范晔 / 刘宋 | 汉末相关纪传（灵帝、献帝纪；董卓、袁绍、刘表、吕布、荀彧、孔融等传） | `houhanshu/` | 待定 | 未收 |
 | 3 辅 | 《华阳国志》 | 常璩 / 东晋 | 蜀汉相关（刘二牧志、刘先主志、刘后主志、先贤士女等） | `huayangguozhi/` | 待定 | 未收 |
@@ -22,9 +22,7 @@
 - 古籍原文属公有领域，但**现代整理本的标点、校勘记可能受版权保护**（如中华书局点校本）。
   进仓库的文本优先用维基文库等明确自由授权的来源，并登记版本；来源不明的录入版不要提交。
 - 无论哪个来源都要抽查错字和注文错位。
-- 维基文库《三国志》注明「按中华书局 1982 年 2 版校对」，断句标点沿用点校本，所以仓库里只放去掉标点的白文，
-  标点版由使用者自己从维基文库下载（`ingest.use_wikisource`，按 `raw/manifest.json` 的 revid，结果可复现）。
-  白文的用字是解析时采用的读法，段落划分和源 id 与解析结果一致。
+- 维基文库《三国志》注明「按中华书局 1982 年 2 版校对」。原文在本地按 `sanguozhi/raw/manifest.json` 中的修订号下载，解析后生成带来源编号的段落和切块。
 - 录入错误不改 raw，写进 `sanguozhi/patches.yaml`；补丁格式见 `ingest/wikitext.apply_patches`，已知问题见下。
 
 ## 三国志 wikitext 已知数据问题
