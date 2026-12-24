@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -76,12 +77,25 @@ def local_default():
 
 def _open(file):
     file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(file, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        if os.fstat(fd).st_mode & 0o077:
-            raise PermissionError("trajectory file must be private")
-    finally:
-        os.close(fd)
+    if os.name == "nt":
+        # Windows files inherit the directory ACL. Use a private directory for
+        # custom paths. POSIX mode bits do not describe effective access here.
+        try:
+            file.touch(exist_ok=False)
+        except FileExistsError:
+            pass
+        info = file.lstat()
+        if (info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+            raise PermissionError("trajectory must be a regular file without additional links")
+    else:
+        fd = os.open(file, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            info = os.fstat(fd)
+            if info.st_mode & 0o077 or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise PermissionError("trajectory file must be private")
+        finally:
+            os.close(fd)
     conn = sqlite3.connect(file, timeout=5, isolation_level=None)
     try:
         conn.execute("PRAGMA journal_mode=WAL")

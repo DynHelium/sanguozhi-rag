@@ -2,6 +2,7 @@
 import json
 import os
 import sqlite3
+import stat
 import sys
 import tempfile
 import unittest
@@ -57,7 +58,21 @@ class Journal(unittest.TestCase):
         self.assertEqual(final["review_raw"], "改后，核实了具体年代。")
         self.assertEqual(final["reply"], answer[-1][1]["content"])
         self.assertEqual(data("end")[0]["status"], "ok")
-        self.assertEqual(self.db.stat().st_mode & 0o777, 0o600)
+        info = self.db.lstat()
+        self.assertTrue(stat.S_ISREG(info.st_mode))
+        if os.name == "nt":
+            self.assertFalse(info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        else:
+            self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+
+    def test_reject_hard_link(self):
+        target = self.db.with_name("other")
+        target.write_bytes(b"original")
+        target.chmod(0o600)
+        self.db.hardlink_to(target)
+        with self.assertRaises(PermissionError):
+            tr._open(self.db)
+        self.assertEqual(target.read_bytes(), b"original")
 
     def test_opt_in(self):
         os.environ.pop("RAG_TRAJECTORY", None)
