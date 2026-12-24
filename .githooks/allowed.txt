@@ -1,6 +1,7 @@
 .env.example
 .gitattributes
 .githooks/allowed.txt
+.githooks/pre-commit
 .githooks/pre-push
 .github/workflows/tests.yml
 .gitignore
