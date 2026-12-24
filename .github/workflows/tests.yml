@@ -123,7 +123,55 @@ jobs:
               if hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() != live.get(path):
                   changes.append(CommitOperationAdd(path_in_repo=path, path_or_fileobj=data))
           print(len(files), "checked. Changed:", [item.path_in_repo for item in changes])
+          target = parent
           if changes and os.environ["GITHUB_EVENT_NAME"] in ("push", "workflow_dispatch") and os.environ["GITHUB_REF"] == "refs/heads/main":
-              print(api.create_commit(repo_id=space, repo_type="space", operations=changes, parent_commit=parent,
-                                      token=os.environ["HF_SPACE_TOKEN"], commit_message="Sync main " + os.environ["GITHUB_SHA"]))
+              result = api.create_commit(repo_id=space, repo_type="space", operations=changes, parent_commit=parent,
+                                      token=os.environ["HF_SPACE_TOKEN"], commit_message="Sync main " + os.environ["GITHUB_SHA"])
+              target = result.oid
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"SPACE_TARGET={target}", file=env)
+          PY
+      - name: Verify the deployed Space revision and live Gradio chatbot
+        if: steps.ready.outputs.ready == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        timeout-minutes: 16
+        run: |
+          python3 -I - <<'PY'
+          import json, os, re, time
+          from urllib.request import Request, urlopen
+
+          target = os.environ["SPACE_TARGET"]
+          if not re.fullmatch("[0-9a-f]{40}", target):
+              raise SystemExit("Invalid Space revision")
+          hub = "https://huggingface.co/api/spaces/helium-hf/sanguozhi-rag"
+          app = "https://helium-hf-sanguozhi-rag.hf.space/config"
+
+          def get(url):
+              req = Request(url, headers={"Cache-Control": "no-cache"})
+              with urlopen(req, timeout=12) as response:
+                  data = json.load(response)
+              if not isinstance(data, dict):
+                  raise ValueError("Unexpected JSON")
+              return data
+
+          deadline = time.monotonic() + 900
+          while time.monotonic() < deadline:
+              try:
+                  info = get(hub)
+                  runtime = info.get("runtime") or {}
+                  stage, running = runtime.get("stage"), runtime.get("sha")
+                  print(f"Expected {target}, running {running}, stage {stage}", flush=True)
+                  if info.get("sha") == target and stage in {"BUILD_ERROR", "RUNTIME_ERROR", "CONFIG_ERROR", "PAUSED"}:
+                      raise SystemExit(f"Space failed: {stage}. Check the Space logs.")
+                  # Accessing the public app also wakes a sleeping Space.
+                  if stage == "SLEEPING" or (stage == "RUNNING" and running == target == info.get("sha")):
+                      config = get(app)
+                      components = {c.get("type") for c in config.get("components", []) if isinstance(c, dict)}
+                      if stage == "RUNNING" and {"chatbot", "textbox"} <= components and config.get("dependencies"):
+                          print(f"Chatbot ready at {target}")
+                          break
+              except (OSError, ValueError, TypeError) as exc:
+                  print(f"Retrying health check: {exc}", flush=True)
+              time.sleep(15)
+          else:
+              raise SystemExit(f"Space did not become healthy at {target} within 15 minutes")
           PY
