@@ -1,5 +1,4 @@
 """LLM 调用的入口. 默认走 OpenAI 兼容接口, 用 DeepSeek V4.1 Flash, 经 OpenRouter 调用 (配置见 .env.example);
-LLM_BACKEND=anthropic 时 complete 转给 rag/claude_llm.py (Claude 原生接口, 如 Claude Haiku 5.5), 调用方式和返回值形状不变.
 
     uv run python -m rag.llm          # 发一句话测连通 (需要 .env)
     uv run python -m tests.test_llm   # 假客户端, 不连网
@@ -7,14 +6,14 @@ LLM_BACKEND=anthropic 时 complete 转给 rag/claude_llm.py (Claude 原生接口
 配置 (rag/config.py; 除 LLM_BASE_URL 外从 .env 读):
     LLM_BASE_URL          "https://openrouter.ai/api/v1" (固定, 暂时不支持本地模型)
     LLM_API_KEY           OpenRouter 的 key (也认 OPENROUTER_API_KEY)
-    LLM_MODEL             "deepseek/deepseek-v4.1-flash"; 必填
+    LLM_MODEL             "deepseek/deepseek-v4.1-flash-1214"
     LLM_REASONING_EFFORT  "low"; 留空时不传这个参数
-    LLM_BACKEND           "openai" (默认) 或 "anthropic"
 
 三个函数的关系: chat 调 complete, complete 调 client().chat.completions.create.
     client()    建 OpenAI 客户端, 整个进程只建一次
     complete()  发一次请求, 返回完整响应 (用工具时要看 tool_calls, finish_reason, usage)
     chat()      只要文字时用: complete(...).choices[0].message.content
+
 
 不在这里做: 重试, 429 退避, 并发控制, 记账; 这些由调用方按需包一层. SDK 抛的异常原样往外抛,
 调用方靠异常信息判断要不要重试 (如字符串里有 "429").
@@ -24,7 +23,7 @@ from typing import TYPE_CHECKING, cast, Any
 from openai import OpenAI
 import functools
 
-from . import config
+from . import config, trajectory
 
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
@@ -56,6 +55,14 @@ def chat(messages: list[dict[str, Any]], **kwargs: Any) -> str:
     reasoning_effort 只在 complete 里处理, chat 不管.
     """
     return complete(messages, **kwargs).choices[0].message.content or ""
+
+
+def _is_flash(model: str) -> bool:
+    return model.lower().split(":")[0].split("/")[-1] in ("deepseek-v4.1-flash", "deepseek-v4.1-flash-1214")
+
+
+def flash_route() -> dict[str, Any]:
+    return {"only": [config.FLASH_PROVIDER], "allow_fallbacks": False}
 
 
 def complete(messages: list[dict[str, Any]], model: str | None = None, **kwargs: Any) -> "ChatCompletion":
@@ -97,15 +104,14 @@ def complete(messages: list[dict[str, Any]], model: str | None = None, **kwargs:
     """
     if config.LLM_REASONING_EFFORT and "reasoning_effort" not in kwargs:
         kwargs["reasoning_effort"] = config.LLM_REASONING_EFFORT
-    if config.LLM_BACKEND == "anthropic":  # Claude 原生接口: 同样的参数, 同样形状的返回值 (见 rag/claude_llm.py)
-        from rag import claude_llm
-        return claude_llm.complete(messages, model=model or config.LLM_MODEL, **kwargs)
+    target = model or config.LLM_MODEL
+    if config.LLM_BACKEND != "openai" or target.lower().startswith(("anthropic/", "claude-")):
+        raise ValueError("仅支持 OpenRouter，Anthropic 接入已移除")
+    if _is_flash(target):
+        kwargs["extra_body"] = {**(kwargs.get("extra_body") or {}), "provider": flash_route()}
     # messages 是普通 dict, SDK 要的是 ChatCompletionMessageParam (几种 TypedDict 的联合), 类型检查器认不出来;
     # kwargs 里可能有 stream, 检查器也推不出返回的是 ChatCompletion 而不是 Stream. 两处都用 cast 告诉它.
-    resp = client().chat.completions.create(
-        model=model or config.LLM_MODEL, messages=cast("list[ChatCompletionMessageParam]", messages), **kwargs)
+    with trajectory.turn("llm", model=target):
+        resp = trajectory.invoke("sdk", client().chat.completions.create,
+                                 cast("list[ChatCompletionMessageParam]", messages), model=target, **kwargs)
     return cast("ChatCompletion", resp)
-
-
-if __name__ == "__main__":
-    print(chat([{"role": "user", "content": "用一句话介绍陈寿。"}]))

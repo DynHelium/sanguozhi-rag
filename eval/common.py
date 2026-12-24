@@ -19,6 +19,22 @@ def out_paths(name: str, questions: list[Path]) -> list[Path]:
     return [OUT_DIR / f"{name}-{q.stem.removeprefix('questions-')}.jsonl" for q in questions]
 
 
+def completed_rows(out: Path, questions: list[dict]) -> set[tuple[str, str]]:
+    """续跑只认同题面同历史的成功记录. 遇到旧题要另起文件, 防止混合两版结果."""
+    done = set()
+    if not out.exists():
+        return done
+    by_id = {q["id"]: q for q in questions}
+    for row in load_jsonl(out):
+        q = by_id.get(row["qid"])
+        if q is None or row.get("error"):
+            continue
+        if row.get("q") != q["q"] or (row.get("history") or []) != (q.get("history") or []):
+            raise ValueError(f"{out.name} 的 {q['id']} 题面或历史不同, 请换 --name")
+        done.add((row["model"], row["qid"]))
+    return done
+
+
 def is_refusal(reply: str) -> bool:
     """启发式: 回答里出现 REFUSAL_WORDS 之一. 会把 "资料没有记载 X, 但记载了 Y" 这种部分回答也算拒答, 判读时以人工为准."""
     return any(w in reply for w in REFUSAL_WORDS)

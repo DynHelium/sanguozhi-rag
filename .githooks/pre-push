@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""Inspect every outgoing commit, including files removed before the tip."""
+from pathlib import Path
+import subprocess
+import sys
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args])
+
+
+allowed = set(Path(__file__).with_name("allowed.txt").read_text(encoding="utf-8").splitlines())
+for line in sys.stdin:
+    _, tip, _, old = line.split()
+    if not tip.strip("0"):
+        continue
+    base = ["^" + old] if old.strip("0") else ["--not", "--remotes=" + sys.argv[1]]
+    for rev in git("rev-list", tip, *base).decode().splitlines():
+        for record in git("ls-tree", "-rz", rev).split(b"\0"):
+            if not record:
+                continue
+            mode, name = record.split(b"\t", 1)
+            if name.decode() not in allowed or not mode.startswith((b"100644 ", b"100755 ")):
+                sys.exit(f"Blocked {rev[:10]}: {name!r} is outside the release allowlist or not a regular file")

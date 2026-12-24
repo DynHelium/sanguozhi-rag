@@ -228,6 +228,16 @@ def test_complete_model_override():
         assert fake.chat.completions.calls[-1]["model"] == "fake-model", "不给 model 就用 config.LLM_MODEL"
 
 
+def test_flash_pins_provider_even_with_extra_body():
+    fake = FakeClient()
+    body = {"usage": {"include": True}, "provider": {"only": ["other"]}}
+    with _Env(client=fake):
+        llm.complete(MSGS, model=config.FLASH_MODEL, extra_body=body)
+        sent = fake.chat.completions.calls[-1]["extra_body"]
+        assert sent == {"usage": {"include": True}, "provider": {"only": ["deepinfra"], "allow_fallbacks": False}}
+        assert body["provider"]["only"] == ["other"]
+
+
 if __name__ == "__main__":
     from tests._run import run as run_tests
     run_tests(globals())

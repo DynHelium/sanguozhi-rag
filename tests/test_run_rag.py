@@ -8,6 +8,25 @@ from eval import run_rag as R
 from rag import agent
 
 
+def test_resume_rejects_stale_questions():
+    import json
+    import tempfile
+    from pathlib import Path
+    from eval.common import completed_rows
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "runs.jsonl"
+        path.write_text(json.dumps(dict(model="m", qid="x", q="question")) + "\n")
+        question = {"id": "x", "q": "question"}
+        assert completed_rows(path, [question]) == {("m", "x")}
+        for update in ({"q": "changed"}, {"history": [{"role": "user", "content": "prior"}]}):
+            try:
+                completed_rows(path, [{**question, **update}])
+            except ValueError as e:
+                assert "--name" in str(e)
+            else:
+                raise AssertionError("旧回答不能沿用")
+
+
 def test_system_prompts():
     lang = R.P_BASE.rsplit("\n", 1)[1]
     for g in R.GROUPS:

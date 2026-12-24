@@ -39,6 +39,7 @@ import random
 import re
 import sys
 import threading
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,7 +47,7 @@ from typing import Any, Callable, Protocol
 
 import yaml
 
-from rag import config
+from rag import config, trajectory
 
 SKILLS_DIR = config.ROOT / "skills"
 _TAIL = re.compile(r"[\s。.!！?？~～]+$")
@@ -98,6 +99,8 @@ def trace(record: dict) -> None:
         tool     一次工具调用: {"tool", "args", "chunks", "error"}
         reply    这一问的回复: {"text", "seconds"}
     写失败 (磁盘等) 时静默跳过, 不影响游戏."""
+    if os.getenv("RAG_GAME_LOG") == "0":
+        return
     rec = {"ts": round(time.time(), 3), **{k: getattr(_ctx, k, None) for k in ("sid", "skill", "turn")}, **record}
     try:
         TRACE_DIR.mkdir(parents=True, exist_ok=True)
@@ -273,7 +276,9 @@ class Router:
                 trace({"type": "tool", **{k: info.get(k) for k in ("tool", "args", "chunks", "error")}})
             if on_event:
                 on_event(kind, info)
-        reply = self._handle(sid, text, logged)
+        with trajectory.turn("game", session=trajectory.session(sid), question=text, skill=sk0.name):
+            reply = self._handle(sid, text, logged)
+            trajectory.event("game_reply", reply=reply)
         trace({"type": "reply", "text": reply, "seconds": round(time.time() - start, 2)})
         return reply
 

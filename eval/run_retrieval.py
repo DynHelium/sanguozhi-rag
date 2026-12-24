@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any, Literal, TypedDict
 
 from eval import metrics
-from rag import bm25, config, dense, fusion, retrieve
+from rag import bm25, config, dense, fusion, retrieve, trajectory
 from rag.schema import ChunkDict, Question, Search, Where
 
 QUESTIONS_PATH = Path(__file__).parent / "retrieval.jsonl"
@@ -119,15 +119,17 @@ def check_gold(questions: list[Question], chunks: list[ChunkDict]) -> list[str]:
     return errors
 
 
-def evaluate(questions: list[Question], search: Search, k_max: int) -> list[Row]:
+def evaluate(questions: list[Question], search: Search, k_max: int, *, run_name: str = "") -> list[Row]:
     """每题取前 k_max 块, 算一行结果: {id, type, q, gold, top (前 5 块的 id), rr, hit@1, hit@5, hit@10}."""
     rows: list[Row] = []
     for q in questions:
-        ranked, gold = search(q["q"], k_max), gold_ids(q)
-        rows.append({"id": q["id"], "type": q.get("type", "?"), "q": q["q"], "gold": q["gold"],
-                     "top": [c["id"] for c in ranked[:5]], "rr": metrics.reciprocal_rank(ranked, gold),
-                     "hit@1": metrics.hit_at_k(ranked, gold, 1), "hit@5": metrics.hit_at_k(ranked, gold, 5),
-                     "hit@10": metrics.hit_at_k(ranked, gold, 10)})
+        with trajectory.turn("eval.run_retrieval", run=run_name, qid=q["id"], question=q["q"]):
+            ranked, gold = search(q["q"], k_max), gold_ids(q)
+            rows.append({"id": q["id"], "type": q.get("type", "?"), "q": q["q"], "gold": q["gold"],
+                         "top": [c["id"] for c in ranked[:5]], "rr": metrics.reciprocal_rank(ranked, gold),
+                         "hit@1": metrics.hit_at_k(ranked, gold, 1), "hit@5": metrics.hit_at_k(ranked, gold, 5),
+                         "hit@10": metrics.hit_at_k(ranked, gold, 10)})
+            trajectory.event("retrieval", ranked_ids=[c["id"] for c in ranked], chunks=ranked, metrics=rows[-1])
     return rows
 
 
@@ -171,6 +173,7 @@ def main() -> None:
     ap.add_argument("--save", action="store_true", help=f"结果存到 {RUNS_DIR}/<结果名>.json (结果名由检索器, 索引, 别名扩展, strict 拼成, 如 hybrid-trans-aliasroute2)")
     ap.add_argument("--compare", type=Path, help="与之前 --save 的结果对比")
     args = ap.parse_args()
+    trajectory.local_default()
 
     if not args.questions.exists():
         sys.exit(f"还没有题目文件 {args.questions}, 格式见本文件 docstring")
@@ -190,7 +193,7 @@ def main() -> None:
     search = (retrieve.make_search(chunks, index, args.alias) if args.alias and args.retriever == "hybrid"
               else RETRIEVERS[args.retriever](chunks, index))
     nones = [q for q in questions if q.get("type") == "none"]
-    rows = evaluate([q for q in questions if q.get("type") != "none"], search, max(KS))
+    rows = evaluate([q for q in questions if q.get("type") != "none"], search, max(KS), run_name=run_name)
     summary = summarize(rows)
     before = json.loads(args.compare.read_text(encoding="utf-8"))["summary"] if args.compare else None
     print(f"检索器 {run_name}, {len(rows)} 题 (另有 none 题 {len(nones)} 道), {len(chunks)} 个 chunk")

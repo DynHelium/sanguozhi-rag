@@ -65,8 +65,7 @@ def main() -> None:
         cost[0] += c.stats["cost"]
         return r
     complete.cost = cost
-    from rag import claude_llm  # 先在主线程建客户端, 免得几个线程同时建 (建当前后端的那一个)
-    claude_llm.client() if config.LLM_BACKEND == "anthropic" else llm.client()
+    llm.client()
     puzzles = {p["id"]: p for p in soup.load_puzzles()}
     with open(CHECKS, encoding="utf-8") as f:
         checks = [json.loads(line) for line in f if line.strip()]

@@ -1,9 +1,7 @@
 """RAG 效果评测: 同一模型分几组回答同一批题, 只差 "有没有资料, 资料怎么来", 看这套 RAG 给模型带来多少提升.
 
-    uv run python -m eval.run_rag --group closed --models deepseek-v4.1-flash --effort low \\
+    uv run python -m eval.run_rag --group closed --models deepseek-v4.1-flash-1214 --effort low \\
         --questions eval/questions-rag50.jsonl eval/questions-rag50-en.jsonl --name rag-ds-closed
-    LLM_BACKEND=anthropic uv run python -m eval.run_rag --group agentic --models claude-haiku-5-5 --effort medium \\
-        --questions eval/questions-rag50.jsonl --name rag-hk-agentic       # Haiku 走 Claude 原生接口 (环境变量覆盖 .env)
     ... --ids i-01 h-03 ...                                                # 只跑这几题 (试跑)
 
 各组 (--group), 一次只跑一组 (agent 的代码介入开关 agent.OFF 是全局的):
@@ -17,6 +15,7 @@
               默认的代码介入 (agent.OFF, 含自查和引文修正), 原来的循环提示, 输出上限 rag/calls.MAX_TOKENS.
               不受上面 "控制住的" 各条约束 (prompt 不允许用自己的知识, 要求引原文), 只用来看生产环境比闭卷好多少;
               和网页聊天唯一的差别: 不接游戏的 handlers (问答题用不到; 模型若调用 start_game, 收到 "没有这个工具")
+              --short: system prompt 换成精简版 (agent.system_short), 用来比较长短 prompt
 
 控制住的: 同一模型五组共用 P_BASE (两个模型也先用同一份); 都允许用自己的知识; 都不要求引原文和编号;
 都不自查, 不做引文修正, 编号修正, 语言提示和语言检查; 都在截断或空回答时重答一次 (agent 组用 after_answer 里的 retry,
@@ -27,6 +26,13 @@ agent 两组的循环提示换成中性的 NEUTRAL_FINAL (原来的 rag/loop.FIN
 结果 data/processed/eval_runs/answers/<name>.jsonl (几套题时按题目文件分, 见 eval.common.out_paths), 每行一个 (模型, 题),
 字段同 eval/run_agent.py 的结果行, 另有 "group" 和 "retried" (重答过一次); 判卷用 eval/ai_judge.py.
 续跑: 跳过已有且没出错的 (模型, 题); 跑完后同一 (模型, 题) 只留最后一行.
+
+多轮题: 题目行可以带 "history" (前几轮的 user / assistant 消息, 回答是出题时写好的固定文字), "q" 是最后一轮的追问.
+各组都把 history 放在本轮问题之前 (agent 组经 agent.run_agent 的 history 参数), 只判最后一轮的回答:
+    {"id": "mt-01", "q": "那他怎么跑到蜀汉去的?",
+     "history": [{"role": "user", "content": "姜维是哪里人?"}, {"role": "assistant", "content": "姜维是天水冀县人."}]}
+前几轮固定, 是为了不让某一组前一轮答错, 后面跟着全错. static 组仍只用最后一轮的问题检索.
+
 """
 import argparse
 import copy
@@ -35,12 +41,14 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
-from eval.common import OUT_DIR, is_refusal, out_paths
+from eval.common import OUT_DIR, completed_rows, is_refusal, out_paths
 from eval.run_agent import _sha, coverage
 from eval.run_retrieval import load_jsonl
-from rag import agent, calls, llm, loop
+from rag import agent, calls, config, llm, loop
+from rag import trajectory
 from rag.calls import PER_MODEL, make_complete, setup
 from rag.library import READ_MAX, Seen, load_library
 
@@ -107,9 +115,11 @@ def oracle_chunks(chunks: list[dict], gold: list[str]) -> list[dict]:
     return [c for c in chunks if want & set(c["sources"])]
 
 
-def one_call(complete, model: str, system: str, user: str, extra: dict) -> tuple[str, int, bool]:
-    """调用一次; 截断或空回答 (agent.bad_reply) 时原样再请求一次. -> (回答, 请求次数, 是否重答过)."""
-    msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+def one_call(complete, model: str, system: str, user: str, extra: dict,
+             history: list[dict] | None = None) -> tuple[str, int, bool]:
+    """调用一次; 截断或空回答 (agent.bad_reply) 时原样再请求一次. -> (回答, 请求次数, 是否重答过).
+    history: 多轮题里写好的前几轮 user / assistant 消息, 放在本轮问题之前."""
+    msgs = [{"role": "system", "content": system}, *(history or []), {"role": "user", "content": user}]
     r = complete(msgs, model=model, **extra)
     reply, finish = r.choices[0].message.content or "", getattr(r.choices[0], "finish_reason", None)
     if not agent.bad_reply(reply, finish):
@@ -120,13 +130,21 @@ def one_call(complete, model: str, system: str, user: str, extra: dict) -> tuple
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="RAG 效果评测 (五组, 见模块说明)")
+    ap.add_argument("--jobs", type=int, help="并发题数, 1 为串行")
     ap.add_argument("--group", choices=GROUPS, required=True)
     ap.add_argument("--models", nargs="+", required=True)
     ap.add_argument("--questions", type=Path, nargs="+", required=True)
     ap.add_argument("--ids", nargs="+", help="只跑这几题")
     ap.add_argument("--name", required=True)
     ap.add_argument("--effort")
+    ap.add_argument("--short", action="store_true",
+                    help="只用于 production: system prompt 换成精简版 agent.system_short (工具行按实际工具拼, 语言规则在最后)")
     args = ap.parse_args()
+    trajectory.local_default()
+    if args.jobs is not None and args.jobs < 1:
+        ap.error("--jobs 须为正整数")
+    if args.short and args.group != "production":
+        ap.error("--short 只用于 --group production")
     prod = args.group == "production"
     if not prod:  # 生产配置保留 rag/calls 和 rag/agent 的默认值
         calls.MAX_TOKENS = MAX_TOKENS  # make_complete 每次请求时读它
@@ -137,59 +155,82 @@ def main() -> None:
         from rag.skills import Router, load_skills
         router = Router({}, load_skills())  # 只用它的 agent_note 和 tools, 不开游戏
         system, tools = agent.system_for(args.models[0]) + router.agent_note(""), agent.TOOLS + router.tools()
+        if args.short:
+            system = agent.system_short(tools, router.agent_note(""))
     else:
         system, tools = system_for(args.group), TOOLS_PLAIN
     lib = load_library("trans")
     sems = {m: threading.Semaphore(PER_MODEL) for m in args.models}
     lock = threading.Lock()
-    meta = {"group": args.group, "effort": args.effort, "index": "trans", "off": sorted(agent.OFF), "max_tokens": calls.MAX_TOKENS,
+    meta = {"group": args.group, "short": args.short, "effort": args.effort, "index": "trans", "off": sorted(agent.OFF), "max_tokens": calls.MAX_TOKENS,
             "system_sha": _sha(system), "tools_sha": _sha(json.dumps(tools, ensure_ascii=False))}
 
-    def one(job: tuple[str, dict, Path]) -> None:
-        m, q, out = job
+    @trajectory.job("eval.run_rag")
+    def one(job: tuple[str, dict, Path, str]) -> None:
+        m, q, out, qfile = job
         gold, equiv, t = q.get("gold", []), q.get("equiv", {}), time.time()
+        started = datetime.now(timezone.utc).isoformat()
+        hist = q.get("history") or None  # 多轮题: 前几轮固定成写好的文字, 只让模型答最后一轮
         complete = make_complete(m, sems[m])
         extra = {"reasoning_effort": args.effort} if args.effort else {}
-        rounds, retried, err = [], False, None
-        try:
-            if args.group in ("agentic", "harness", "production"):
-                res = agent.run_agent(q["q"], lib, model=m, complete=complete, system=system, effort=args.effort,
-                                      tools=tools, review=None if prod else False)
-                reply, seen_chunks, rounds, n_calls = res["reply"], res["chunks"], res["rounds"], res["calls"]
-                retried = any(r["tool"] == "retry" for r in rounds)
-            else:
-                got = {"closed": [], "static": lib.search(q["q"]) if args.group == "static" else [],
-                       "oracle": oracle_chunks(lib.chunks, gold)}[args.group]
-                seen = Seen()  # 不带 "此段还有裴注" 的提示: 这几组没有 read
-                user = CONTEXT.format(context=seen.add(got) if got else "(没有找到)", q=q["q"]) if args.group != "closed" else q["q"]
-                reply, n_calls, retried = one_call(complete, m, system, user, extra)
-                seen_chunks = seen.chunks
-                if args.group == "static":
-                    rounds = [{"tool": "search", "args": {"query": q["q"]}, "chunks": [c["id"] for c in got], "error": None, "by": "code"}]
-        except Exception as e:  # 接口报错: 记下来继续, 下次重跑
-            reply, seen_chunks, n_calls, err = "", [], 0, f"{type(e).__name__}: {e}"[:500]
+        reply, seen_chunks, n_calls, rounds, retried, err = answer(q, m, complete, extra, hist, gold)
+        row_extra = {"started": started}
+        cov = coverage(seen_chunks, gold, equiv)
+        st = complete.stats
         row = {"model": m.split("/")[-1], "model_full": m, "qid": q["id"], "type": q.get("type", "?"), "q": q["q"], "gold": gold,
-               "retrieved": [c["id"] for c in seen_chunks], **coverage(seen_chunks, gold, equiv),
+               "retrieved": [c["id"] for c in seen_chunks], **cov,
                "reply": reply, "refused": is_refusal(reply), "retried": retried, "sec": round(time.time() - t, 1),
-               "rounds": rounds, "calls": n_calls, "usage": complete.stats, **meta}
+               "rounds": rounds, "calls": n_calls, "usage": st, **meta, **row_extra}
+        if hist:
+            row["history"] = hist
         if err:
             row["error"] = err
+        trajectory.evaluation(row)
         with lock, open(out, "a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
         n_tools = sum(1 for r in rounds if r.get("by") == "model")
         print(f"{row['model']} {args.group} {q['id']} {row['sec']}s 工具 {n_tools} 次 {len(reply)} 字"
               + (" 重答" if retried else "") + (f" 错误 {err}" if err else ""), file=sys.stderr, flush=True)
 
+    def answer(q: dict, m: str, complete, extra: dict, hist: list[dict] | None,
+               gold: list[str]) -> tuple[str, list[dict], int, list[dict], bool, str | None]:
+        """答一题 -> (回答, 看过的块, 请求次数, rounds, 是否重答过, 接口报错); 接口报错时记下来, 不抛出."""
+        rounds, retried, err = [], False, None
+        try:
+            if args.group in ("agentic", "harness", "production"):
+                res = agent.run_agent(q["q"], lib, model=m, complete=complete, system=system, effort=args.effort,
+                                      tools=tools, review=None if prod else False, history=hist)
+                reply, seen_chunks, rounds, n_calls = res["reply"], res["chunks"], res["rounds"], res["calls"]
+                retried = any(r["tool"] == "retry" for r in rounds)
+            else:
+                got = {"closed": [], "static": static_search(q["q"]) if args.group == "static" else [],
+                       "oracle": oracle_chunks(lib.chunks, gold)}[args.group]
+                seen = Seen()  # 不带 "此段还有裴注" 的提示: 这几组没有 read
+                user = CONTEXT.format(context=seen.add(got) if got else "(没有找到)", q=q["q"]) if args.group != "closed" else q["q"]
+                reply, n_calls, retried = one_call(complete, m, system, user, extra, hist)
+                seen_chunks = seen.chunks
+                if args.group == "static":
+                    rounds = [{"tool": "search", "args": {"query": q["q"]}, "chunks": [c["id"] for c in got], "error": None, "by": "code"}]
+        except Exception as e:  # 接口报错: 记下来继续, 下次重跑
+            reply, seen_chunks, n_calls, err = "", [], 0, f"{type(e).__name__}: {e}"[:500]
+        return reply, seen_chunks, n_calls, rounds, retried, err
+
+    def static_search(text: str) -> list[dict]:
+        """static 组的单次检索。"""
+        got = lib.search(text)
+        trajectory.event("retrieval", tool="search", ranked_ids=[c["id"] for c in got])
+        return got
+
     outs = out_paths(args.name, args.questions)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     jobs = []
     for qp, out in zip(args.questions, outs):
-        done = {(r["model"], r["qid"]) for r in load_jsonl(out) if not r.get("error")} if out.exists() else set()
         qs = [q for q in load_jsonl(qp) if not args.ids or q["id"] in args.ids]
-        jobs += [(m, q, out) for q in qs for m in args.models if (m.split("/")[-1], q["id"]) not in done]
+        done = completed_rows(out, qs)
+        jobs += [(m, q, out, qp.name) for q in qs for m in args.models if (m.split("/")[-1], q["id"]) not in done]
     print(f"要跑 {len(jobs)} 个 (模型, 题)", file=sys.stderr)
     llm.client()  # 先在主线程建好客户端, 同 eval/run_agent.py
-    with ThreadPoolExecutor(max(1, PER_MODEL * len(args.models))) as ex:
+    with ThreadPoolExecutor(args.jobs or PER_MODEL * len(args.models)) as ex:
         list(ex.map(one, jobs))
     for out in outs:  # 同一 (模型, 题) 重跑过的, 只留最后一条
         if out.exists():

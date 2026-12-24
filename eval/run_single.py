@@ -33,6 +33,7 @@ from eval.common import OUT_DIR, is_refusal, out_paths
 from eval.run_agent import _sha, coverage
 from eval.run_retrieval import QUESTIONS_PATH, load_jsonl
 from rag import llm
+from rag import trajectory
 from rag.library import Seen, load_library
 from rag.calls import PER_MODEL, make_complete, setup
 from rag.quotes import check_cites, extract_quotes, verify_quotes
@@ -72,6 +73,7 @@ def main() -> None:
     ap.add_argument("--name", required=True)
     ap.add_argument("--effort")
     args = ap.parse_args()
+    trajectory.local_default()
     args.models = [setup(m) for m in args.models]  # 检查 key, 短名补全, 模型和 .env 的 LLM_BACKEND 对得上
     outs = out_paths(args.name, args.questions)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -79,6 +81,7 @@ def main() -> None:
     sems = {m: threading.Semaphore(PER_MODEL) for m in args.models}
     lock = threading.Lock()
 
+    @trajectory.job("eval.run_single")
     def one(job: tuple[str, dict, Path]) -> None:
         m, q, out = job
         gold, equiv, t = q.get("gold", []), q.get("equiv", {}), time.time()
@@ -86,6 +89,7 @@ def main() -> None:
         extra = {"reasoning_effort": args.effort} if args.effort else {}
         seen = Seen()
         got = [] if args.no_context else lib.search(q["q"])
+        trajectory.event("retrieval", tool="search", ranked_ids=[c["id"] for c in got])
         context = seen.add(got) if got else "(没有资料)"
         user = f"资料:\n\n{context}\n\n问题: {q['q']}"
         try:
@@ -102,6 +106,7 @@ def main() -> None:
                "calls": 1, "usage": complete.stats, "prompt": "SINGLE-nocontext" if args.no_context else "SINGLE", "system_sha": _sha(SINGLE), "effort": args.effort, "index": "trans"}
         if err:
             row["error"] = err
+        trajectory.evaluation(row)
         with lock, open(out, "a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
         print(f"{row['model']} {q['id']} {row['sec']}s 看到{'✓' if row['gold_in_ctx'] else '✗'} 引文 ✓{sum(1 for _, c in quotes if c)}"

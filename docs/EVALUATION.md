@@ -19,7 +19,7 @@
 纪年写法接近提问（"薨"→"去世"，"七年"→"建安七年"），所以搜白话好得多；同一个人的不同称呼（太祖、曹公、魏武）由别名扩展处理。
 查询端的停用词是照着这 48 道题挑的，所以它们算开发集。
 
-37 道留出题（`eval/questions-holdout.jsonl` 里有 gold 的部分）上，搜原文的 BM25 hit@10 为 0.78，agent 用的检索为 0.97
+37 道公开回归题（`eval/questions-holdout.jsonl` 里有 gold 的部分）上，搜原文的 BM25 hit@10 为 0.78，agent 用的检索为 0.97
 （MRR 0.62 → 0.91）。直接用英文问题检索（`eval/questions-en.jsonl`，100 道有 gold）hit@10 只有 0.39：索引是中文的，所以 agent
 会先把人名和术语译回中文再搜。
 
@@ -33,7 +33,7 @@ uv run python -m eval.run_retrieval -r hybrid --index trans --alias route2   # �
 ### 设计
 
 **题目**：50 道（`eval/questions-rag50.jsonl`，英文版 `eval/questions-rag50-en.jsonl`）。其中 38 道出自作者：推断、演义辨析、
-官职地理各 10 道，以及 8 道按人平时的问法提的开放题；另外 12 道按固定种子从留出题、事实题、人物题里随机抽取。每题中英文各问一次。
+官职地理各 10 道，以及 8 道按人平时的问法提的开放题；另外 12 道按固定种子从公开回归题、事实题、人物题里随机抽取。每题中英文各问一次。
 这些题在开发过程中用过，所以检索和 agent 的数字可能偏乐观。
 
 **五组**，每个模型都跑这五组，每组每题一遍：
@@ -128,8 +128,8 @@ uv run python -m eval.run_retrieval -r hybrid --index trans --alias route2   # �
 ### 复现
 
 ```bash
-# 跑题: 每组一次, 每个题集一次 (Haiku: 环境变量 LLM_BACKEND=anthropic)
-uv run python -m eval.run_rag --group closed --models deepseek-v4.1-flash --effort low \
+# 以下命令使用当前 DeepSeek 后端。Haiku 仅保留历史结果。
+uv run python -m eval.run_rag --group closed --models deepseek-v4.1-flash-1214 --effort low \
     --questions eval/questions-rag50.jsonl --name rag-ds-closed-rag50
 # --group 可选 closed / static / oracle / agentic / production
 ```
