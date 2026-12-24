@@ -1,12 +1,9 @@
 """下载维基文库的标点版, 生成检索要用的数据: 下载 -> 解析 -> 切块. 跑检索前需要先运行这一步.
 
-rag/ 和 eval/ 只读这一步生成的 data/processed/sanguozhi.jsonl 和 chunks.jsonl, 从不读白文 baiwen.jsonl
-(白文不会被改动或覆盖, 它只是仓库里可以直接查看的原文副本).
-
     uv run python -m ingest.use_wikisource            # 按 data/sources/sanguozhi/raw/manifest.json 的 revid 下载 (结果可复现)
     uv run python -m ingest.use_wikisource --latest   # 下载各卷最新修订 (manifest.json 随之更新; 补丁可能要调整)
 
-为什么要下载: 仓库里只放白文 (data/sources/sanguozhi/baiwen.jsonl, 见 ingest/baiwen.py). 检索要按句号切块,
+检索要按句号切块,
 回答要引用带标点的原文, 所以要先取得标点版. 维基文库的文字以 CC BY-SA 4.0 提供 (原文本身是公有领域),
 下载到本地使用; 再发布这些文字时请按该协议署名.
 

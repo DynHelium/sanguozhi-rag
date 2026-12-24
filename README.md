@@ -159,7 +159,7 @@ an LLM (Claude Sonnet) that searches the original text. Method, full results and
 | `app/` | Gradio web chat (`chat.py`) and the standalone Turtle Soup page (`soup.py`) |
 | `skills/` | Game descriptions for the chat (`SKILL.md`) |
 | `eval/` | Retrieval and answer evaluation scripts, question sets |
-| `data/` | Unpunctuated text, translation, alias and era tables, puzzle bank |
+| `data/` | Source metadata, translations, alias and era tables, puzzle bank |
 | `tests/` | Unit tests (no network, no LLM) |
 | `docs/` | Design notes, evaluation, deployment |
 
@@ -176,10 +176,9 @@ an LLM (Claude Sonnet) that searches the original text. Method, full results and
 
 ## Data and licenses
 
-- The full text in this repository is **unpunctuated** (`data/sources/sanguozhi/baiwen.jsonl`). The *Sanguozhi* and
-  Pei Songzhi's annotations are in the public domain, but the punctuation in the Wikisource transcription follows the
-  Zhonghua Book Company (中华书局) critical edition, so `ingest.use_wikisource` downloads the punctuated text from
-  Wikisource at fixed revisions instead.
+- Run `uv run python -m ingest.use_wikisource` to download the 65 volumes and Pei Songzhi's annotations
+  from Wikisource at pinned revisions. The repository includes the revision manifest, corrections and
+  modern Chinese translations. The full classical text is generated locally.
 - Code: MIT ([LICENSE](LICENSE)). Data under `data/`, the question sets and the evaluation results: CC BY-SA 4.0
   ([LICENSE-DATA](LICENSE-DATA), in Chinese, lists the files and sources).
 

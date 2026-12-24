@@ -3,13 +3,12 @@
 代码按 LICENSE（MIT）授权；下面列出的数据文件（data/ 下的数据、eval/*.jsonl 评测题、海龟汤题库，
 以及 eval-judging 分支里的评测结果）按下面的方式授权。
 
-1. 《三国志》白文 data/sources/sanguozhi/baiwen.jsonl
-   陈寿《三国志》正文和裴松之注是公有领域。白文由维基文库（zh.wikisource.org）的录入去掉标点生成，
-   段落划分沿用该录入；维基文库录入的贡献按 CC BY-SA 4.0 授权（https://creativecommons.org/licenses/by-sa/4.0/），
-   本文件按同一协议提供。
+1. 《三国志》维基文库修订清单和校勘补丁
+   陈寿《三国志》正文和裴松之注属于公有领域。维基文库录入贡献采用 CC BY-SA 4.0
+   （https://creativecommons.org/licenses/by-sa/4.0/）。
    来源：维基文库《三國志》各卷页面，revid 见 data/sources/sanguozhi/raw/manifest.json（2026-09 下载）。
    data/sources/sanguozhi/raw/manifest.json 和 data/sources/sanguozhi/patches.yaml 同此授权。
-   仓库不附带全书的标点版；`uv run python -m ingest.use_wikisource` 会按上述 revid 下载，
+   仓库不附带全书的文言原文；`uv run python -m ingest.use_wikisource` 会按上述 revid 下载，
    下载内容的使用和再发布请遵守 CC BY-SA 4.0。下面 5、7 两项里的短摘录带有维基文库录入的标点，见那两项。
 
 2. 年号参考表 data/eras_ref.json

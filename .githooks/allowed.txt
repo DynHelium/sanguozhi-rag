@@ -87,7 +87,6 @@ data/processed/translations/卷65.jsonl
 data/soup/checks.jsonl
 data/soup/puzzles.jsonl
 data/sources/README.md
-data/sources/sanguozhi/baiwen.jsonl
 data/sources/sanguozhi/patches.yaml
 data/sources/sanguozhi/raw/manifest.json
 docs/DEPLOY.md
@@ -123,7 +122,6 @@ eval/run_single.py
 eval/soup.py
 eval/tool_calling.py
 ingest/__init__.py
-ingest/baiwen.py
 ingest/eras.py
 ingest/fetch_wikisource.py
 ingest/pinyin_index.py

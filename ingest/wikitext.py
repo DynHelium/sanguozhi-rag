@@ -12,7 +12,7 @@
 数据来源
     zh.wikisource.org 的 `三國志/卷01` ... `三國志/卷65`, 经 MediaWiki API 取原始 wikitext (不是渲染后的 HTML),
     由 ingest/fetch_wikisource.py 下载到 data/sources/sanguozhi/raw/卷NN.wiki, 每卷的 revid 记在 manifest.json.
-    维基文库本注明按中华书局点校本校对, 断句标点沿用点校本, 所以仓库里只放白文 (ingest/baiwen.py),
+    维基文库本注明按中华书局点校本校对, 断句标点沿用点校本。
     标点版由使用者用 ingest.use_wikisource 按 revid 下载 (见 data/sources/README.md).
 
 原则
