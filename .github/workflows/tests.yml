@@ -21,7 +21,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv sync
       - run: uv run python -m ingest.use_wikisource
-        continue-on-error: true
+      - run: uv run python -m ingest.trans_chunks
       - run: uv run python -m tests
 
   # 带真实 bge-m3 的测试: 要下载约 2.3GB 模型, 只在手动触发时跑

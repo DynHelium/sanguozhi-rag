@@ -132,12 +132,18 @@ def test_bad_data():
         raise AssertionError(bad)
 
 
+def require_corpus(processed):
+    assert (processed / "documents.jsonl").is_file(), "缺文书目录"
+    if not (processed / "sanguozhi.jsonl").is_file():
+        raise Skip("尚未下载固定版本原文，先运行 ingest.use_wikisource 和 ingest.trans_chunks")
+    assert (processed / "chunks-trans.jsonl").is_file(), "请先运行 ingest.trans_chunks"
+
+
 def test_catalog():
     from ingest.trans_chunks import PROCESSED
     from rag.retrieve import load_chunks
 
-    if not (PROCESSED / "documents.jsonl").exists():
-        raise Skip("缺文书目录")
+    require_corpus(PROCESSED)
     chunks = load_chunks("trans")
     lib = agent.Library(chunks, lambda q, k: [chunks[lib.pos[q]]], {})
     lib.documents = DocumentView.load(lib)
@@ -175,8 +181,7 @@ def test_catalog():
 def test_mixed_narrative_citations():
     from ingest.trans_chunks import PROCESSED
     from rag.retrieve import load_chunks
-    if not (PROCESSED / "documents.jsonl").exists():
-        raise Skip("缺文书目录")
+    require_corpus(PROCESSED)
     chunks = load_chunks("trans")
     lib = agent.Library(chunks, lambda q, k: [chunks[lib.pos[q]]], {})
     lib.documents = DocumentView.load(lib)
@@ -205,8 +210,7 @@ def test_mixed_narrative_citations():
 def test_collections_and_sections():
     from ingest.trans_chunks import PROCESSED
     from rag.retrieve import load_chunks
-    if not (PROCESSED / "documents.jsonl").exists():
-        raise Skip("缺文书目录")
+    require_corpus(PROCESSED)
     chunks = load_chunks("trans")
     lib = agent.Library(chunks, lambda q, k: [chunks[lib.pos[q]]], {})
     view = lib.documents = DocumentView.load(lib)
