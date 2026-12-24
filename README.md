@@ -37,7 +37,7 @@ after a quiet period takes about two minutes.
 
 ## Quickstart
 
-SQLite logging is off by default. Set `RAG_TRAJECTORY=1` to log locally to `~/.sanguozhi-rag/trajectory.sqlite3`. Set `RAG_GAME_LOG=0` to disable the separate JSONL logs. Run `git config core.hooksPath .githooks` after cloning to enable the pre-push allowlist.
+SQLite logging is off by default. Set `RAG_TRAJECTORY=1` to log locally to `~/.sanguozhi-rag/trajectory.sqlite3`. Set `RAG_GAME_LOG=0` to disable the separate JSONL logs. Run `git config core.hooksPath .githooks` after cloning to enable the pre-push allowlist and the macOS pre-commit tests. On macOS, install uv first. The hook rebuilds chunks and runs the offline suite on staged files in a temporary directory. It downloads the pinned volumes if the local corpus is missing or the manifest differs.
 
 Requires [uv](https://docs.astral.sh/uv/) and Python ≥ 3.11. Downloading the text and the embedding model needs network
 access; asking questions calls the model through OpenRouter and is billed to your key.

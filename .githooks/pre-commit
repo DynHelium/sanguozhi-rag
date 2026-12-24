@@ -1,0 +1,32 @@
+#!/bin/sh
+# Test the index in isolation so unstaged files and local configuration stay out.
+set -eu
+[ "$(uname -s)" = Darwin ] || exit 0
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
+export PATH
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/sanguozhi-check.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+git checkout-index --all --prefix="$tmp/"
+raw=data/sources/sanguozhi/raw
+# Reuse locally downloaded volumes only for the staged revision manifest.
+if cmp -s "$raw/manifest.json" "$tmp/$raw/manifest.json"; then
+    set -- "$raw"/卷??.wiki
+    if [ "$#" -eq 65 ]; then
+        cp "$@" "$tmp/$raw/"
+    fi
+fi
+cd "$tmp"
+unset DATA_DIR UV_PROJECT_ENVIRONMENT VIRTUAL_ENV PYTHONPATH ALLOW_MODEL_DOWNLOAD
+unset RAG_GAME_LOG RAG_TRAJECTORY
+uv sync --frozen --quiet
+run() { .venv/bin/python -m "$@"; }
+set -- "$raw"/卷??.wiki
+if [ "$#" -eq 65 ]; then
+    run ingest.sanguozhi
+    run rag.chunk
+else
+    run ingest.use_wikisource
+fi
+run ingest.trans_chunks
+run tests
